@@ -1,29 +1,32 @@
 #!/bin/bash
-# Builds "BRIR Convolver.app" with the Swift compiler from Xcode or the Command Line Tools.
+# Builds "BRIR Convolver.app" with Rust (https://rustup.rs) and the Command Line Tools.
 set -euo pipefail
 cd "$(dirname "$0")"
+
+export PATH="$PATH:$HOME/.cargo/bin:/opt/homebrew/bin"
+command -v cargo >/dev/null || { echo "Rust isn't installed; get it from https://rustup.rs" >&2; exit 1; }
+export MACOSX_DEPLOYMENT_TARGET=14.4
+TARGET=aarch64-apple-darwin
+OUT="${CARGO_TARGET_DIR:-target}/$TARGET/release"
 
 APP="build/BRIR Convolver.app"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
 echo "Compiling…"
-xcrun swiftc -O -wmo -parse-as-library -swift-version 5 \
-    -target arm64-apple-macos14.4 \
-    -framework CoreAudio -framework AudioToolbox -framework Accelerate \
-    -framework AppKit -framework SwiftUI -framework ServiceManagement -framework AVFoundation \
-    -framework Vision -framework CoreMedia -framework CoreVideo \
-    Sources/*.swift -o "$APP/Contents/MacOS/BRIRConvolver"
+cargo build --release --locked --workspace --target "$TARGET"
+cp "$OUT/BRIRConvolver" "$APP/Contents/MacOS/BRIRConvolver"
 
 cp Info.plist "$APP/Contents/Info.plist"
 
 # Virtual surround audio device (AudioServerPlugIn), shipped inside the app and installed from it.
-echo "Compiling surround device driver…"
+echo "Linking surround device driver…"
 DRV="$APP/Contents/Resources/BRIRConvolverSurround.driver"
 mkdir -p "$DRV/Contents/MacOS"
-xcrun clang -O2 -Wall -Wextra -bundle -target arm64-apple-macos14.4 \
-    -framework CoreAudio -framework CoreFoundation \
-    Driver/BRIRConvolverDevice.c -o "$DRV/Contents/MacOS/BRIRConvolverSurround"
+xcrun clang -bundle -target arm64-apple-macos14.4 \
+    -Wl,-exported_symbol,_BRIRConvolverDevice_Create -Wl,-dead_strip -Wl,-x \
+    "$OUT/libbrirconvolver_device.a" -framework CoreFoundation \
+    -o "$DRV/Contents/MacOS/BRIRConvolverSurround"
 cp Driver/Info.plist "$DRV/Contents/Info.plist"
 codesign --force --sign - --timestamp=none "$DRV" >/dev/null
 

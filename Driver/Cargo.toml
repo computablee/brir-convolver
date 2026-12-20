@@ -1,0 +1,11 @@
+[package]
+name = "brirconvolver-device"
+version = "1.0.0"
+edition = "2021"
+description = "BRIR Convolver Surround: a virtual 7.1.4 loopback audio device (AudioServerPlugIn)"
+publish = false
+
+[lib]
+name = "brirconvolver_device"
+path = "src/lib.rs"
+crate-type = ["staticlib"]   # linked into a loadable bundle by build.sh
