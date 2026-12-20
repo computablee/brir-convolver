@@ -1,12 +1,13 @@
 //! Drawing helpers for the analysis charts: theme, axes, labels and tooltips.
 
-use super::kit::{ns, rect, styled};
+use super::kit::{dynamic, rect, styled, tint};
 use crate::analysis::{EAR_NAMES, PATH_NAMES, SHORT_NAMES};
 use objc2::rc::Retained;
 use objc2_app_kit::*;
 use objc2_foundation::*;
 
-// Dark chart surface; series = speaker hue, ear = line style.
+// The chart's colours as they are in dark appearance (`hex` has their light counterparts); series = speaker hue,
+// ear = line style.
 pub const SURFACE: u32 = 0x1a1a19;
 pub const SURFACE2: u32 = 0x232322;
 pub const TOOLTIP: u32 = 0x2b2b29;
@@ -19,7 +20,21 @@ pub const RIGHT_SPEAKER: u32 = 0x3987e5; // blue
 pub fn hex(c: u32) -> Retained<NSColor> {
     hex_alpha(c, 1.0)
 }
+/// A colour of the theme, which follows the appearance; any other colour is the same in both.
 pub fn hex_alpha(c: u32, alpha: f64) -> Retained<NSColor> {
+    let light = match c {
+        SURFACE | TOOLTIP => 0xffffff,
+        SURFACE2 => 0xeceae5,
+        TEXT => 0x1c1c1a,
+        TEXT2 => 0x45443f,
+        MUTED => 0x6b6a64,
+        LEFT_SPEAKER => 0xc2410c,
+        RIGHT_SPEAKER => 0x1d6fd6,
+        _ => return fixed(c, alpha),
+    };
+    dynamic(move |dark| fixed(if dark { c } else { light }, alpha))
+}
+fn fixed(c: u32, alpha: f64) -> Retained<NSColor> {
     let part = |shift: u32| ((c >> shift) & 0xff) as f64 / 255.0;
     NSColor::colorWithSRGBRed_green_blue_alpha(part(16), part(8), part(0), alpha)
 }
@@ -27,10 +42,10 @@ pub fn white(alpha: f64) -> Retained<NSColor> {
     NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, alpha)
 }
 pub fn grid() -> Retained<NSColor> {
-    white(0.06)
+    tint(0.08)
 }
 pub fn grid_strong() -> Retained<NSColor> {
-    white(0.16)
+    tint(0.2)
 }
 
 /// Series 0..3 = LL, LR, RL, RR; 4/5 = left/right ear sums.
@@ -189,7 +204,7 @@ impl Plot {
         let visible = |f: &f64| *f >= self.x_range.0 && *f <= self.x_range.1;
         let minors = [10.0, 100.0, 1000.0, 10000.0].into_iter().flat_map(|d| (2..=9).map(move |m| d * m as f64));
         for f in minors.filter(visible) {
-            self.vertical(self.x(f)).stroke(&white(0.06 * 0.6), 1.0);
+            self.vertical(self.x(f)).stroke(&tint(0.045), 1.0);
         }
         let majors = [20.0, 50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0, 10000.0, 20000.0];
         for f in majors.into_iter().filter(visible) {
@@ -247,7 +262,7 @@ pub fn draw_tooltip(at: NSPoint, bounds: NSRect, title: &str, rows: &[(Option<us
     }
     let b = rect(x, y, w, h);
     fill(&hex_alpha(TOOLTIP, 0.97), b, 8.0);
-    white(0.08).setStroke();
+    tint(0.14).setStroke();
     NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(b, 8.0, 8.0).stroke();
     draw(&title, x + 10.0, y + 8.0, Anchor::TopLeading);
     let mut ry = y + 8.0 + size.height + 6.0;
@@ -270,15 +285,5 @@ pub fn rounded_digits(size: f64) -> Retained<NSFont> {
             .fontDescriptorWithDesign(NSFontDescriptorSystemDesignRounded)
             .and_then(|d| NSFont::fontWithDescriptor_size(&d, size))
             .unwrap_or(font)
-    }
-}
-/// Text with letters spaced apart.
-pub fn tracked(s: &str, size: f64, tracking: f64, color: u32) -> Retained<NSAttributedString> {
-    // SAFETY: constants exported by AppKit; the kerning value is a number, as documented.
-    unsafe {
-        let text = NSMutableAttributedString::from_attributed_nsstring(&weighted(s, size, NSFontWeightSemibold, color));
-        let range = NSRange::new(0, ns(s).length());
-        text.addAttribute_value_range(NSKernAttributeName, &NSNumber::new_f64(tracking), range);
-        Retained::into_super(text)
     }
 }

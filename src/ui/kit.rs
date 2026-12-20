@@ -3,7 +3,7 @@
 
 use crate::brir::Speaker;
 use block2::RcBlock;
-use objc2::rc::{Allocated, Retained};
+use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Bool};
 use objc2::{define_class, msg_send, sel, AnyThread, ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, Message};
 use objc2_app_kit::*;
@@ -33,13 +33,19 @@ pub fn snap(v: f64) -> f64 {
 }
 /// Black in light and white in dark appearance, at an opacity: the tints of a grouped form.
 pub fn tint(alpha: f64) -> Retained<NSColor> {
+    dynamic(move |dark| {
+        let white = if dark { 1.0 } else { 0.0 };
+        NSColor::colorWithSRGBRed_green_blue_alpha(white, white, white, alpha)
+    })
+}
+/// A colour that `pick` chooses for dark or light appearance whenever it is used.
+pub fn dynamic(pick: impl Fn(bool) -> Retained<NSColor> + 'static) -> Retained<NSColor> {
     let provider = RcBlock::new(move |a: NonNull<NSAppearance>| {
         // SAFETY: AppKit passes a valid appearance, and expects a colour it doesn't own.
         unsafe {
             let names = NSArray::from_slice(&[NSAppearanceNameAqua, NSAppearanceNameDarkAqua]);
             let best = a.as_ref().bestMatchFromAppearancesWithNames(&names);
-            let white = if best.is_some_and(|n| &*n == NSAppearanceNameDarkAqua) { 1.0 } else { 0.0 };
-            let color = NSColor::colorWithSRGBRed_green_blue_alpha(white, white, white, alpha);
+            let color = pick(best.is_some_and(|n| &*n == NSAppearanceNameDarkAqua));
             NonNull::new_unchecked(Retained::autorelease_ptr(color))
         }
     });
@@ -54,6 +60,8 @@ pub enum Font {
     Title2,
     Title3,
     Countdown,
+    /// A reading that stands on its own.
+    Figure,
     Header,
     Body,
     BodyDigits,
@@ -65,12 +73,14 @@ pub enum Font {
 impl Font {
     pub fn get(self) -> Retained<NSFont> {
         // SAFETY: constants exported by AppKit.
-        let (regular, semibold, light) = unsafe { (NSFontWeightRegular, NSFontWeightSemibold, NSFontWeightLight) };
+        let (regular, semibold, light, medium) =
+            unsafe { (NSFontWeightRegular, NSFontWeightSemibold, NSFontWeightLight, NSFontWeightMedium) };
         let digits = NSFont::monospacedDigitSystemFontOfSize_weight;
         match self {
             Font::Title2 => NSFont::systemFontOfSize_weight(17.0, semibold),
             Font::Title3 => NSFont::systemFontOfSize(15.0),
             Font::Countdown => digits(40.0, light),
+            Font::Figure => digits(20.0, medium),
             Font::Header => NSFont::systemFontOfSize_weight(13.0, semibold),
             Font::Body => NSFont::systemFontOfSize(13.0),
             Font::BodyDigits => digits(13.0, regular),
@@ -161,7 +171,10 @@ pub enum Elem {
     Button { title: String, enabled: bool, small: bool, key: &'static str, help: &'static str, action: Action },
     /// Shows or hides the rows below it.
     Disclosure { title: &'static str, open: bool, action: Action },
-    Switch { label: String, on: bool, enabled: bool, action: Action },
+    /// `big` is the regular size, for a switch that stands on its own; otherwise it's a form row's small one.
+    Switch { label: String, on: bool, enabled: bool, big: bool, action: Action },
+    /// A push button that stays in while it's on.
+    Toggle { title: String, on: bool, enabled: bool, help: &'static str, action: Action },
     PopUp {
         label: String,
         options: Options,
@@ -169,8 +182,6 @@ pub enum Elem {
         enabled: bool,
         help: &'static str,
         action: Action,
-        /// Drawn as a button, as outside a form.
-        bordered: bool,
     },
     Stepper { label: String, value: i64, limit: i64, action: Action },
     Field { label: String, value: String, action: Action },
@@ -205,15 +216,9 @@ impl Elem {
     }
     pub fn help(mut self, s: &'static str) -> Elem {
         match &mut self {
-            Elem::Button { help, .. } | Elem::PopUp { help, .. } => *help = s,
+            Elem::Button { help, .. } | Elem::PopUp { help, .. } | Elem::Toggle { help, .. } => *help = s,
             Elem::Text(t) => t.help = s.into(),
             _ => {}
-        }
-        self
-    }
-    pub fn bordered(mut self) -> Elem {
-        if let Elem::PopUp { bordered, .. } = &mut self {
-            *bordered = true
         }
         self
     }
@@ -723,45 +728,6 @@ impl MeterView {
     }
 }
 
-define_class!(
-    /// A pop-up button in the style of a grouped form: its title, then a pair of chevrons in a circle.
-    // SAFETY: drawing is the only thing overridden.
-    #[unsafe(super(NSPopUpButton, NSButton, NSControl, NSView, NSResponder, NSObject))]
-    #[thread_kind = MainThreadOnly]
-    #[name = "BRIRPopUpButton"]
-    pub struct PopUpButton;
-
-    impl PopUpButton {
-        #[unsafe(method(wantsUpdateLayer))]
-        fn wants_update_layer(&self) -> bool {
-            false
-        }
-        #[unsafe(method(drawRect:))]
-        fn draw(&self, _: NSRect) {
-            let b = self.bounds();
-            let enabled = self.isEnabled();
-            let ink = if enabled { NSColor::labelColor() } else { NSColor::tertiaryLabelColor() };
-            let title = self.titleOfSelectedItem().unwrap_or_default();
-            let s = styled(&title.to_string(), &Font::Body.get(), &ink);
-            let size = s.size();
-            let y = (b.size.height - size.height) / 2.0;
-            let right = b.size.width - POPUP_RIGHT;
-            let x = (right - size.width).max(12.0);
-            draw_truncated(&s, x, y, right - x);
-            let circle = rect(b.size.width - 23.0, (b.size.height - 20.0) / 2.0, 20.0, 20.0);
-            tint(if enabled { 0.074 } else { 0.045 }).setFill();
-            NSBezierPath::bezierPathWithOvalInRect(circle).fill();
-            let ink = if enabled { tint(1.0) } else { ink };
-            if let Some(image) = symbol("chevron.up.chevron.down", 10.0, &ink) {
-                let s = image.size();
-                let (x, y) = (circle.origin.x + (20.0 - s.width) / 2.0, circle.origin.y + (20.0 - s.height) / 2.0);
-                image.drawInRect(rect(x, y, s.width, s.height));
-            }
-        }
-    }
-);
-const POPUP_RIGHT: f64 = 35.0;
-
 /// Draw in one line at most `width` wide, ending in … if it doesn't fit.
 pub fn draw_truncated(s: &NSAttributedString, x: f64, y: f64, width: f64) {
     let size = s.size();
@@ -775,7 +741,7 @@ pub fn draw_truncated(s: &NSAttributedString, x: f64, y: f64, width: f64) {
 /// An SF Symbol in one colour.
 pub fn symbol(name: &str, size: f64, color: &NSColor) -> Option<Retained<NSImage>> {
     // SAFETY: a constant exported by AppKit.
-    let weight = unsafe { if size > 20.0 { NSFontWeightLight } else { NSFontWeightSemibold } };
+    let weight = unsafe { if size > 20.0 { NSFontWeightRegular } else { NSFontWeightSemibold } };
     let config = NSImageSymbolConfiguration::configurationWithPointSize_weight(size, weight)
         .configurationByApplyingConfiguration(&NSImageSymbolConfiguration::configurationWithPaletteColors(&NSArray::from_slice(&[color])));
     NSImage::imageWithSystemSymbolName_accessibilityDescription(&ns(name), None)?.imageWithSymbolConfiguration(&config)
@@ -869,26 +835,25 @@ impl Widget {
                 control(&b);
                 upcast(b)
             }
-            Elem::Switch { .. } => {
+            Elem::Switch { big, .. } => {
                 let s = NSSwitch::new(mtm);
-                s.setControlSize(NSControlSize::Mini);
+                s.setControlSize(if *big { NSControlSize::Regular } else { NSControlSize::Mini });
                 control(&s);
                 upcast(s)
             }
-            Elem::PopUp { bordered: true, .. } => {
-                let p = NSPopUpButton::new(mtm);
-                p.setAutoenablesItems(false);
-                control(&p);
-                upcast(p)
+            Elem::Toggle { .. } => {
+                let b = NSButton::new(mtm);
+                b.setBezelStyle(NSBezelStyle::Push);
+                b.setButtonType(NSButtonType::PushOnPushOff);
+                control(&b);
+                upcast(b)
             }
             Elem::PopUp { .. } => {
-                // SAFETY: NSPopUpButton's initialiser.
-                let p: Retained<PopUpButton> = unsafe {
-                    let this: Allocated<PopUpButton> = PopUpButton::alloc(mtm);
-                    msg_send![this, initWithFrame: rect(0.0, 0.0, 100.0, 24.0), pullsDown: false]
-                };
-                p.setBordered(false);
+                let p = NSPopUpButton::new(mtm);
                 p.setAutoenablesItems(false);
+                if let Some(c) = p.cell() {
+                    c.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+                }
                 control(&p);
                 upcast(p)
             }
@@ -938,6 +903,7 @@ impl Widget {
     pub fn fits(&self, elem: &Elem) -> bool {
         match (&self.elem, elem) {
             (Elem::Button { small: a, .. }, Elem::Button { small: b, .. }) => a == b,
+            (Elem::Switch { big: a, .. }, Elem::Switch { big: b, .. }) => a == b,
             (a, b) => std::mem::discriminant(a) == std::mem::discriminant(b),
         }
     }
@@ -984,7 +950,7 @@ impl Widget {
             }
             Elem::Symbol { name, ink } if changed => {
                 let v: &NSImageView = self.cast();
-                v.setImage(symbol(name, if *name == "waveform.path.ecg" { 28.0 } else { 9.0 }, &ink.get()).as_deref());
+                v.setImage(symbol(name, if *name == "waveform.path.ecg" { 26.0 } else { 11.0 }, &ink.get()).as_deref());
             }
             Elem::Dot(ink) if changed => self.cast::<NSBox>().setFillColor(&ink.get()),
             Elem::Button { title, enabled, key, help: h, action, .. } => {
@@ -1004,7 +970,19 @@ impl Widget {
                     self.cast::<NSButton>().setImage(chevron(name).as_deref());
                 }
             }
-            Elem::Switch { label, on, enabled, action } => {
+            Elem::Toggle { title, on, enabled, help: h, action } => {
+                act(action);
+                let b: &NSButton = self.cast();
+                if (b.state() != 0) != *on {
+                    b.setState(*on as isize);
+                }
+                if changed {
+                    b.setTitle(&ns(title));
+                    b.setEnabled(*enabled);
+                    help(h);
+                }
+            }
+            Elem::Switch { label, on, enabled, action, .. } => {
                 act(action);
                 let s: &NSSwitch = self.cast();
                 // Compared with the control itself, which has already changed when the user clicked it.
@@ -1032,7 +1010,6 @@ impl Widget {
                     p.setEnabled(*enabled);
                     p.setAccessibilityLabel(Some(&ns(label)));
                     help(h);
-                    self.view.setNeedsDisplay(true);
                 }
             }
             Elem::Stepper { label, value, action, .. } => {
@@ -1091,14 +1068,14 @@ impl Widget {
             }
             Elem::Symbol { .. } => self.cast::<NSImageView>().image().map_or(NSSize::ZERO, |i| i.size()),
             Elem::Dot(_) => NSSize::new(9.0, 9.0),
-            Elem::Button { .. } | Elem::Stepper { .. } | Elem::PopUp { bordered: true, .. } => self.view.fittingSize(),
+            Elem::Button { .. } | Elem::Toggle { .. } | Elem::Stepper { .. } => self.view.fittingSize(),
+            Elem::PopUp { .. } => {
+                let s = self.view.fittingSize();
+                NSSize::new(s.width.min(width), s.height)
+            }
+            Elem::Switch { big: true, .. } => self.view.fittingSize(),
             Elem::Disclosure { .. } => NSSize::new(width, 24.0),
             Elem::Switch { .. } => NSSize::new(36.0, 16.0),
-            Elem::PopUp { options, selected, .. } => {
-                let title = options.iter().find(|o| o.1 == *selected).map_or("", |o| &o.0);
-                let w = styled(title, &Font::Body.get(), &NSColor::labelColor()).size().width.ceil();
-                NSSize::new((w + 12.0 + POPUP_RIGHT).min(width), 17.5)
-            }
             Elem::Field { .. } => NSSize::new(width, 16.0),
             Elem::HoldButton { .. } => NSSize::new(134.0, 25.0),
             Elem::Meters(m) => NSSize::new(width, m.height()),
@@ -1113,10 +1090,13 @@ impl Widget {
         let r = match &self.elem {
             Elem::Text(_) => rect(o.x - LABEL_INSET, o.y, s.width + 2.0 * LABEL_INSET, s.height),
             Elem::Field { .. } => rect(o.x - LABEL_INSET, o.y, s.width + 2.0 * LABEL_INSET, s.height),
-            Elem::PopUp { bordered: false, .. } => rect(o.x, o.y + (s.height - 24.0) / 2.0, s.width, 24.0),
             _ => rect(o.x, o.y, s.width, s.height),
         };
-        let r = if matches!(self.elem, Elem::Button { .. } | Elem::Stepper { .. } | Elem::PopUp { bordered: true, .. }) {
+        let bezeled = matches!(
+            self.elem,
+            Elem::Button { .. } | Elem::Toggle { .. } | Elem::Stepper { .. } | Elem::PopUp { .. }
+        );
+        let r = if bezeled {
             self.view.frameForAlignmentRect(r)
         } else {
             r
@@ -1125,7 +1105,7 @@ impl Widget {
         if self.view.frame() != r {
             let resized = self.view.frame().size != r.size;
             self.view.setFrame(r);
-            if resized && matches!(self.elem, Elem::Meters(_) | Elem::PopUp { .. }) {
+            if resized && matches!(self.elem, Elem::Meters(_)) {
                 self.view.setNeedsDisplay(true);
             }
         }

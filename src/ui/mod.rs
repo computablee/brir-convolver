@@ -3,54 +3,68 @@
 
 mod analysis;
 mod calibration;
+mod dashboard;
 mod form;
 mod kit;
-mod main_window;
 mod plot;
+mod settings;
 
 use crate::main_queue::on_main;
 use crate::state::{self, act, AppState};
-use analysis::{AnalysisWindow, Choices};
+use analysis::Choices;
 use block2::RcBlock;
 use calibration::Sheet;
-use form::{scroll_view, Form};
+use dashboard::Dashboard;
 use kit::{mtm, ns, rect, Action, Target};
-use main_window::Local;
 use objc2::rc::Retained;
 use objc2::runtime::{ProtocolObject, Sel};
 use objc2::{define_class, msg_send, sel, MainThreadOnly};
 use objc2_app_kit::*;
 use objc2_foundation::*;
 use objc2_uniform_type_identifiers::{UTTypeAudio, UTTypeFolder, UTTypeWAV};
+use settings::{Pane, SettingsWindow};
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 
 const MAIN: &str = "BRIR Convolver";
-const ANALYSIS: &str = "BRIR Analysis";
 
 struct MainWindow {
     window: Retained<NSWindow>,
-    form: Form,
-    local: Local,
-    sheet: Option<Sheet>,
+    dashboard: Dashboard,
+}
+
+/// The menu items that show the state.
+struct Checks {
+    enabled: Retained<NSMenuItem>,
+    bypass: Retained<NSMenuItem>,
+}
+impl Checks {
+    fn update(&self, s: &AppState) {
+        self.enabled.setState(s.enabled as isize);
+        self.bypass.setState(s.bypass as isize);
+        self.bypass.setEnabled(s.enabled);
+    }
 }
 
 struct MenuBarItem {
     item: Retained<NSStatusItem>,
     icon: &'static str,
-    enabled: Retained<NSMenuItem>,
-    bypass: Retained<NSMenuItem>,
+    checks: Checks,
     status: Retained<NSMenuItem>,
 }
 
 struct Ui {
     delegate: Retained<Delegate>,
     menu_bar: MenuBarItem,
+    /// The Audio menu's items.
+    checks: Checks,
     /// What the menu items do.
     _targets: Vec<Retained<Target>>,
     main: Option<MainWindow>,
-    analysis: Option<AnalysisWindow>,
-    /// The analysis window's settings while it is closed.
+    settings: Option<SettingsWindow>,
+    /// The sheet that sets straight ahead, and the window it is on.
+    sheet: Option<(Sheet, Retained<NSWindow>)>,
+    /// What the analysis showed when the main window was last closed.
     choices: Option<Choices>,
 }
 
@@ -67,20 +81,17 @@ fn with_ui(f: impl FnOnce(&mut Ui)) -> bool {
         Err(_) => false,
     })
 }
-fn with_analysis(f: impl FnOnce(&mut AnalysisWindow)) {
-    with_ui(|ui| ui.analysis.iter_mut().for_each(f_once(f)));
+/// Use the main window, if it is open; returns whether it was.
+fn with_main(f: impl FnOnce(&mut MainWindow)) -> bool {
+    let mut found = false;
+    with_ui(|ui| found = ui.main.as_mut().map(f).is_some());
+    found
 }
-/// An FnMut that calls `f` the first time.
-fn f_once<T>(f: impl FnOnce(&mut T)) -> impl FnMut(&mut T) {
-    let mut f = Some(f);
-    move |x| {
-        if let Some(f) = f.take() {
-            f(x)
-        }
-    }
-}
-fn hover_changed(over: bool) {
-    with_analysis(|w| w.hover_changed(over))
+/// Use the Settings window, if it is open; returns whether it was.
+fn with_settings(f: impl FnOnce(&mut SettingsWindow)) -> bool {
+    let mut found = false;
+    with_ui(|ui| found = ui.settings.as_mut().map(f).is_some());
+    found
 }
 
 /// Something shown may have changed.
@@ -98,48 +109,45 @@ pub fn readings_changed() {
     }
 }
 
-
 fn refresh(s: &AppState) {
     let hidden_too = HIDDEN_TOO.take();
     let visible = |w: &NSWindow| hidden_too || w.occlusionState().contains(NSWindowOcclusionState::Visible);
     with_ui(|ui| {
         ui.menu_bar.update(s);
+        ui.checks.update(s);
         if let Some(main) = ui.main.as_mut().filter(|m| visible(&m.window)) {
-            main.update(s);
+            main.dashboard.update(s);
         }
-        if let Some(a) = ui.analysis.as_mut().filter(|a| visible(&a.window)) {
-            a.update(s);
+        if let Some(settings) = ui.settings.as_mut().filter(|w| visible(&w.window)) {
+            settings.update(s);
         }
+        ui.update_sheet(s);
     });
 }
 
-impl MainWindow {
-    fn update(&mut self, s: &AppState) {
-        self.form.update(&main_window::sections(s, &self.local));
+impl Ui {
+    /// Show, update or take away the sheet that sets straight ahead. It goes on Settings when that is where it was
+    /// asked for, and on the main window otherwise.
+    fn update_sheet(&mut self, s: &AppState) {
+        let wanted = s.head.calibration_visible;
         match &mut self.sheet {
-            Some(sheet) if s.head.calibration_visible => sheet.update(&s.head),
-            Some(sheet) => {
-                self.window.endSheet(&sheet.window);
+            Some((sheet, _)) if wanted => sheet.update(&s.head),
+            Some((sheet, host)) => {
+                host.endSheet(&sheet.window);
                 self.sheet = None;
             }
-            None if s.head.calibration_visible => {
+            None if wanted => {
+                let settings = self.settings.as_ref().map(|w| &w.window).filter(|w| w.isKeyWindow());
+                let Some(host) = settings.or(self.main.as_ref().map(|m| &m.window)).cloned() else {
+                    return on_main(|| act(|s| s.head.cancel_calibration()));
+                };
                 let sheet = Sheet::new(&s.head);
-                self.window.beginSheet_completionHandler(&sheet.window, None);
-                self.sheet = Some(sheet);
+                host.beginSheet_completionHandler(&sheet.window, None);
+                self.sheet = Some((sheet, host));
             }
             None => {}
         }
     }
-}
-
-fn form_resized() {
-    if !with_ui(|ui| ui.main.iter().for_each(|m| m.form.layout())) {
-        changed()
-    }
-}
-fn toggle_positions() {
-    with_ui(|ui| ui.main.iter_mut().for_each(|m| m.local.positions_open ^= true));
-    changed();
 }
 
 // MARK: Windows
@@ -176,40 +184,37 @@ pub fn open_main() {
     let mut window = None;
     with_ui(|ui| {
         if ui.main.is_none() {
-            let style = NSWindowStyleMask::FullSizeContentView;
-            let w = new_window(MAIN, NSSize::new(900.0, 672.0), NSSize::new(560.0, 672.0), "main", style);
+            let size = NSSize::new(1180.0, 780.0);
+            let w = new_window(MAIN, size, dashboard::MIN_SIZE, "dashboard", NSWindowStyleMask::empty());
             w.setDelegate(Some(ProtocolObject::from_ref(&*ui.delegate)));
-            let form = main_window::new_form(form_resized);
-            let frame = w.contentView().map_or(NSRect::ZERO, |v| v.bounds());
-            w.setContentView(Some(&scroll_view(&form.doc, frame)));
-            ui.main = Some(MainWindow { window: w, form, local: Local::new(), sheet: None });
+            let dashboard = Dashboard::new(ui.choices.take().unwrap_or_else(Choices::new));
+            w.setContentView(Some(&dashboard.view));
+            ui.main = Some(MainWindow { window: w, dashboard });
         }
         window = ui.main.as_ref().map(|m| m.window.clone());
     });
-    act(AppState::refresh_launch_at_login);
-    state::with(|s| with_ui(|ui| ui.main.iter_mut().for_each(|m| m.update(s))));
+    act(|s| s.want_analysis(true));
     if let Some(w) = window {
         w.makeKeyAndOrderFront(None);
     }
 }
 
-pub fn open_analysis() {
+/// Open Settings at a pane.
+pub fn open_settings(pane: Pane) {
     let mut window = None;
     with_ui(|ui| {
-        if ui.analysis.is_none() {
-            let size = NSSize::new(1180.0, 748.0);
-            let w = new_window(ANALYSIS, size, NSSize::new(940.0, 640.0), "viz", NSWindowStyleMask::empty());
-            w.setIdentifier(Some(&ns("viz")));
-            // SAFETY: the class conforms to NSWindowRestoration.
-            unsafe { w.setRestorationClass(Some(<Delegate as objc2::ClassType>::class())) };
-            w.setDelegate(Some(ProtocolObject::from_ref(&*ui.delegate)));
-            let choices = ui.choices.take().unwrap_or_else(Choices::new);
-            ui.analysis = Some(AnalysisWindow::new(w, choices));
+        match &mut ui.settings {
+            Some(w) => w.show(pane),
+            None => {
+                let w = SettingsWindow::new(pane);
+                w.window.setDelegate(Some(ProtocolObject::from_ref(&*ui.delegate)));
+                ui.settings = Some(w);
+            }
         }
-        window = ui.analysis.as_ref().map(|a| a.window.clone());
+        window = ui.settings.as_ref().map(|w| w.window.clone());
     });
-    act(|s| s.want_analysis(true));
-    state::with(|s| with_ui(|ui| ui.analysis.iter_mut().for_each(|a| a.update(s))));
+    act(AppState::refresh_launch_at_login);
+    state::with(|s| with_settings(|w| w.update(s)));
     if let Some(w) = window {
         w.makeKeyAndOrderFront(None);
     }
@@ -219,14 +224,16 @@ pub fn open_analysis() {
 fn window_closed(w: &NSWindow) {
     let is = |other: &NSWindow| std::ptr::eq(w, other);
     with_ui(|ui| {
-        if let Some(a) = ui.analysis.take_if(|a| is(&a.window)) {
-            ui.choices = Some(a.take_choices());
-            on_main(|| act(|s| s.want_analysis(false)));
-            later_drop(a);
+        if ui.sheet.as_ref().is_some_and(|(_, host)| is(host)) {
+            on_main(|| act(|s| s.head.cancel_calibration()));
         }
         if let Some(m) = ui.main.take_if(|m| is(&m.window)) {
-            on_main(|| act(|s| s.head.cancel_calibration()));
+            ui.choices = Some(m.dashboard.analysis.choices());
+            on_main(|| act(|s| s.want_analysis(false)));
             later_drop(m);
+        }
+        if let Some(settings) = ui.settings.take_if(|s| is(&s.window)) {
+            later_drop(settings);
         }
     });
 }
@@ -240,6 +247,7 @@ fn later_drop<T: 'static>(x: T) {
 }
 
 fn choose_brir() {
+    open_main();
     let mut window = None;
     with_ui(|ui| window = ui.main.as_ref().map(|m| m.window.clone()));
     let Some(window) = window else { return };
@@ -292,16 +300,19 @@ impl MenuBuilder {
         menu.addItem(&NSMenuItem::separatorItem(mtm()));
     }
 
-    fn main_menu(&mut self, app: &NSApplication) {
+    fn main_menu(&mut self, app: &NSApplication) -> Checks {
         let bar = self.menu("");
         let submenu = |title: &str, m: &NSMenu| {
-            let i = self.item(&bar, title, None, "");
+            // SAFETY: an item without an action.
+            let i = unsafe { bar.addItemWithTitle_action_keyEquivalent(&ns(title), None, &ns("")) };
             i.setSubmenu(Some(m));
         };
         let option = NSEventModifierFlags::Option | NSEventModifierFlags::Command;
 
         let m = self.menu(MAIN);
         self.item(&m, "About BRIR Convolver", Some(sel!(orderFrontStandardAboutPanel:)), "");
+        self.separator(&m);
+        self.call(&m, "Settings…", || open_settings(Pane::last()), ",");
         self.separator(&m);
         let services = self.menu("Services");
         self.item(&m, "Services", None, "").setSubmenu(Some(&services));
@@ -313,6 +324,12 @@ impl MenuBuilder {
         self.separator(&m);
         self.item(&m, "Quit BRIR Convolver", Some(sel!(terminate:)), "q");
         submenu(MAIN, &m);
+
+        let m = self.menu("File");
+        self.call(&m, "Open BRIR…", choose_brir, "o");
+        self.separator(&m);
+        self.item(&m, "Close", Some(sel!(performClose:)), "w");
+        submenu("File", &m);
 
         let m = self.menu("Edit");
         self.item(&m, "Undo", Some(sel!(undo:)), "z");
@@ -330,8 +347,18 @@ impl MenuBuilder {
             .setKeyEquivalentModifierMask(NSEventModifierFlags::Control | NSEventModifierFlags::Command);
         submenu("View", &m);
 
+        // Everything the main window's buttons do, for the keyboard and for when the window is closed.
+        let m = self.menu("Audio");
+        let enabled = self.call(&m, "Convolution", || act(|s| s.set_enabled(!s.enabled)), "e");
+        let bypass = self.call(&m, "Bypass", || act(|s| s.set_bypass(!s.bypass)), "b");
+        self.separator(&m);
+        self.call(&m, "Reset Preamp", || act(AppState::reset_preamp), "");
+        self.call(&m, "Test Speakers", || act(AppState::run_surround_test), "");
+        self.call(&m, "Recenter Head Tracking", || act(|s| s.head.recenter()), "");
+        submenu("Audio", &m);
+        let checks = Checks { enabled, bypass };
+
         let window = self.menu("Window");
-        self.item(&window, "Close", Some(sel!(performClose:)), "w");
         self.item(&window, "Minimize", Some(sel!(performMiniaturize:)), "m");
         self.item(&window, "Zoom", Some(sel!(performZoom:)), "");
         self.separator(&window);
@@ -340,13 +367,13 @@ impl MenuBuilder {
         self.item(&help, "BRIR Convolver Help", Some(sel!(showHelp:)), "?");
         submenu("Help", &help);
         self.call(&window, MAIN, open_main, "");
-        self.call(&window, ANALYSIS, open_analysis, "");
         self.separator(&window);
         self.item(&window, "Bring All to Front", Some(sel!(arrangeInFront:)), "");
 
         app.setMainMenu(Some(&bar));
         app.setWindowsMenu(Some(&window));
         app.setHelpMenu(Some(&help));
+        checks
     }
 
     fn menu_bar_item(&mut self) -> MenuBarItem {
@@ -363,13 +390,13 @@ impl MenuBuilder {
             #[allow(deprecated)]
             NSApplication::sharedApplication(mtm()).activateIgnoringOtherApps(true);
         }
-        self.call(&m, "Open BRIR Convolver…", || front(open_main), "");
-        self.call(&m, "BRIR Analysis…", || front(open_analysis), "");
+        self.call(&m, "Open BRIR Convolver", || front(open_main), "");
+        self.call(&m, "Settings…", || front(|| open_settings(Pane::last())), "");
         self.item(&m, "Quit", Some(sel!(terminate:)), "q");
         // SAFETY: a constant length; the item is kept for the life of the app.
         let item = NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
         item.setMenu(Some(&m));
-        MenuBarItem { item, icon: "", enabled, bypass, status }
+        MenuBarItem { item, icon: "", checks: Checks { enabled, bypass }, status }
     }
 }
 
@@ -387,9 +414,7 @@ impl MenuBarItem {
                 b.setImage(image.as_deref())
             }
         }
-        self.enabled.setState(s.enabled as isize);
-        self.bypass.setState(s.bypass as isize);
-        self.bypass.setEnabled(s.enabled);
+        self.checks.update(s);
         if self.status.title().to_string() != s.status {
             self.status.setTitle(&ns(&s.status));
         }
@@ -406,20 +431,6 @@ define_class!(
     struct Delegate;
 
     unsafe impl NSObjectProtocol for Delegate {}
-    /// The analysis window comes back after a restart if it was open. (The main window always opens.)
-    unsafe impl NSWindowRestoration for Delegate {
-        #[unsafe(method(restoreWindowWithIdentifier:state:completionHandler:))]
-        fn restore(
-            id: &NSString,
-            _: &NSCoder,
-            done: &block2::DynBlock<dyn Fn(*mut NSWindow, *mut NSError)>,
-        ) {
-            if id.to_string() == "viz" {
-                on_main(open_analysis); // once launching has finished
-            }
-            done.call((std::ptr::null_mut(), std::ptr::null_mut()));
-        }
-    }
     unsafe impl NSApplicationDelegate for Delegate {
         #[unsafe(method(applicationDidFinishLaunching:))]
         fn launched(&self, _: &NSNotification) {
@@ -476,8 +487,9 @@ pub fn run() {
     let delegate: Retained<Delegate> = unsafe { msg_send![Delegate::alloc(mtm), init] };
     app.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
     let mut menus = MenuBuilder { targets: vec![] };
-    menus.main_menu(&app);
+    let checks = menus.main_menu(&app);
     let menu_bar = menus.menu_bar_item();
-    UI.set(Some(Ui { delegate, menu_bar, _targets: menus.targets, main: None, analysis: None, choices: None }));
+    let (main, settings, sheet, choices) = (None, None, None, None);
+    UI.set(Some(Ui { delegate, menu_bar, checks, _targets: menus.targets, main, settings, sheet, choices }));
     app.run();
 }
