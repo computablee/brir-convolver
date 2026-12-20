@@ -4,13 +4,15 @@ use super::kit::{draw_truncated, mtm, ns, rect, tint, Action, Target};
 use super::plot::*;
 use crate::analysis::{ramp, IrAnalysis, SPEC_RANGE};
 use crate::brir::SpeakerPair;
-use crate::state::{act, AppState};
+use crate::spectrum::{self, Analyzer, TAP};
+use crate::state::{act, every, AppState};
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{define_class, msg_send, AnyThread, DefinedClass, MainThreadOnly, Message};
 use objc2_app_kit::*;
 use objc2_core_graphics::*;
 use objc2_foundation::*;
+use objc2_quartz_core::{CAShapeLayer, CATransaction};
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::rc::Rc;
@@ -53,7 +55,7 @@ const TILE: f64 = 75.0; // height of the figures at the top
 const TABS_Y: f64 = PAD + TILE + 14.0;
 const TOP: f64 = TABS_Y + 24.0 + 12.0; // where the tab's content starts
 /// The narrowest the charts and their controls fit in.
-pub const MIN_WIDTH: f64 = 776.0;
+pub const MIN_WIDTH: f64 = 830.0;
 
 /// What the user has chosen here; kept while the app runs, even with the window closed.
 #[derive(Clone)]
@@ -64,10 +66,12 @@ pub struct Choices {
     include_preamp: bool,
     hidden: HashSet<usize>,
     window: usize,
+    /// Show the spectrum of what is playing behind the frequency response.
+    spectrum: bool,
 }
 impl Choices {
     pub fn new() -> Self {
-        Choices { tab: Tab::Response, ears: false, smoothing: 1, include_preamp: false, hidden: HashSet::new(), window: 1 }
+        Choices { tab: Tab::Response, ears: false, smoothing: 1, include_preamp: false, hidden: HashSet::new(), window: 1, spectrum: true }
     }
 }
 
@@ -78,6 +82,8 @@ struct Scene {
     analysis: Option<Arc<IrAnalysis>>,
     analysis_id: usize,
     analyzing: bool,
+    /// Audio is being convolved, so there is something for the live spectrum to show.
+    running: bool,
     preamp_db: f64,
     pairs: Vec<SpeakerPair>,
     pair: SpeakerPair,
@@ -683,6 +689,29 @@ impl AnalysisView {
 }
 
 define_class!(
+    /// Shows the live spectrum over the frequency response. Its layer is a shape, which is given a new outline many
+    /// times a second: nothing is redrawn for that, least of all the chart underneath.
+    // SAFETY: NSView has no special subclassing requirements.
+    #[unsafe(super(NSView, NSResponder, NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "BRIRSpectrumView"]
+    struct SpectrumView;
+
+    impl SpectrumView {
+        /// The pointer reads the chart through it.
+        #[unsafe(method_id(hitTest:))]
+        fn hit_test(&self, _: NSPoint) -> Option<Retained<NSView>> {
+            None
+        }
+    }
+);
+/// How often the live spectrum is brought up to date.
+const SPECTRUM_RATE: f64 = 30.0;
+fn spectrum_tick() {
+    super::with_main(|m| m.dashboard.analysis.show_spectrum());
+}
+
+define_class!(
     /// A series in the legend: click to show or hide it.
     // SAFETY: NSView has no special subclassing requirements.
     #[unsafe(super(NSView, NSResponder, NSObject))]
@@ -808,6 +837,12 @@ impl Menu {
     }
 }
 
+impl Drop for AnalysisPane {
+    fn drop(&mut self) {
+        self.set_spectrum_shown(false)
+    }
+}
+
 pub struct AnalysisPane {
     scene: Shared,
     root: Retained<AnalysisView>,
@@ -820,6 +855,14 @@ pub struct AnalysisPane {
     pairs_shown: Vec<SpeakerPair>,
     preamp: Retained<NSButton>,
     _preamp_target: Retained<Target>,
+    live: Retained<NSButton>,
+    _live_target: Retained<Target>,
+    spectrum: Retained<SpectrumView>,
+    shape: Retained<CAShapeLayer>,
+    analyzer: Analyzer,
+    levels: Vec<f64>,
+    /// Runs while the live spectrum is in view.
+    timer: Option<Retained<NSTimer>>,
     legend: Vec<Retained<LegendItem>>,
     spinner: Retained<NSProgressIndicator>,
 }
@@ -832,6 +875,7 @@ impl AnalysisPane {
             analysis: None,
             analysis_id: 0,
             analyzing: false,
+            running: false,
             preamp_db: 0.0,
             pairs: vec![],
             pair: SpeakerPair::ALL[0],
@@ -872,6 +916,24 @@ impl AnalysisPane {
         preamp_target.set(Action::Flag(|on| choose(|c| c.include_preamp = on)));
         preamp_target.attach(&preamp);
         root.addSubview(&preamp);
+        // SAFETY: the target is set just below.
+        let live = unsafe { NSButton::checkboxWithTitle_target_action(&ns("Live spectrum"), None, None, mtm()) };
+        live.setToolTip(Some(&ns(
+            "Shade the spectrum of what is playing right now behind the curves: the output in twelfth-octave bands, \
+             from −90 dBFS at the bottom of the chart to 0 dBFS at the top.",
+        )));
+        let live_target = Target::new();
+        live_target.set(Action::Flag(|on| choose(|c| c.spectrum = on)));
+        live_target.attach(&live);
+        root.addSubview(&live);
+        let shape = CAShapeLayer::new();
+        shape.setLineWidth(1.0);
+        // SAFETY: NSView's initialiser.
+        let spectrum: Retained<SpectrumView> = unsafe { msg_send![SpectrumView::alloc(mtm()), init] };
+        spectrum.setLayer(Some(&shape));
+        spectrum.setWantsLayer(true);
+        spectrum.setHidden(true);
+        root.addSubview(&spectrum);
         let legend = (0..4)
             .map(|_| {
                 let this = LegendItem::alloc(mtm()).set_ivars((Cell::new(0), Cell::new(false)));
@@ -916,6 +978,13 @@ impl AnalysisPane {
             pairs_shown: vec![],
             preamp,
             _preamp_target: preamp_target,
+            live,
+            _live_target: live_target,
+            spectrum,
+            shape,
+            analyzer: Analyzer::new(),
+            levels: vec![],
+            timer: None,
             legend,
             spinner,
         }
@@ -942,6 +1011,7 @@ impl AnalysisPane {
                 && scene.analysis.is_some() == s.analysis.is_some()
                 && scene.analysis_id == s.analysis_id
                 && scene.analyzing == s.analyzing
+                && scene.running == s.running
                 && (scene.preamp_db == s.preamp_db || !preamp_shown)
                 && scene.pairs == s.available_pairs
                 && scene.pair == s.analysis_pair
@@ -957,6 +1027,7 @@ impl AnalysisPane {
             scene.analysis.clone_from(&s.analysis);
             scene.analysis_id = s.analysis_id;
             scene.analyzing = s.analyzing;
+            scene.running = s.running;
             scene.preamp_db = s.preamp_db;
             scene.pairs.clone_from(&s.available_pairs);
             scene.pair = s.analysis_pair;
@@ -991,6 +1062,13 @@ impl AnalysisPane {
         let preamp = rect(PAD + 283.0, TOP + 12.0 - size.height / 2.0, size.width, size.height);
         self.preamp.setFrame(self.preamp.frameForAlignmentRect(preamp));
         self.windows.show(c.window, on(Tab::Impulse), 72.0, TOP);
+        self.live.setHidden(!on(Tab::Response));
+        self.live.setState(c.spectrum as isize);
+        let size = self.live.fittingSize();
+        let live = rect(PAD + 520.0 + 14.0, TABS_Y + 12.0 - size.height / 2.0, size.width, size.height);
+        self.live.setFrame(self.live.frameForAlignmentRect(live));
+        let spectrum_shown = on(Tab::Response) && c.spectrum && scene.running;
+        self.spectrum.setFrame(Scene::inside(scene.card(), 64.0, 26.0));
 
         let series = if ready && c.tab != Tab::Spectrogram { scene.series() } else { &[] };
         let y = if c.tab == Tab::Decay { TOP + 0.5 } else { TOP + 5.0 };
@@ -1024,6 +1102,55 @@ impl AnalysisPane {
         self.overlay.setFrame(self.root.bounds());
         self.root.setNeedsDisplay(true);
         self.overlay.setNeedsDisplay(true);
+        drop(scene);
+        self.set_spectrum_shown(spectrum_shown);
+    }
+
+    /// Start or stop following the audio. While nothing is shown, the audio thread records nothing.
+    fn set_spectrum_shown(&mut self, shown: bool) {
+        if shown == self.timer.is_some() {
+            return;
+        }
+        TAP.set_enabled(shown);
+        self.spectrum.setHidden(!shown);
+        match self.timer.take() {
+            Some(timer) => {
+                timer.invalidate();
+                self.shape.setPath(None);
+            }
+            None => self.timer = Some(every(1.0 / SPECTRUM_RATE, 0.004, spectrum_tick)),
+        }
+    }
+
+    /// Outline the spectrum of the audio as it is now.
+    fn show_spectrum(&mut self) {
+        let visible = |w: Retained<NSWindow>| w.occlusionState().contains(NSWindowOcclusionState::Visible);
+        if !self.root.window().is_some_and(visible) || !self.analyzer.bands(F_MIN, F_MAX, &mut self.levels) {
+            return;
+        }
+        let NSSize { width, height } = self.spectrum.bounds().size;
+        let count = self.levels.len() as f64;
+        let path = CGMutablePath::new();
+        // SAFETY: no transform is passed.
+        unsafe {
+            // The layer's origin is at the bottom left.
+            CGMutablePath::move_to_point(Some(&path), std::ptr::null(), 0.0, 0.0);
+            for (i, db) in self.levels.iter().enumerate() {
+                let level = (1.0 - db / spectrum::FLOOR_DB).clamp(0.0, 1.0);
+                for edge in [i as f64, i as f64 + 1.0] {
+                    CGMutablePath::add_line_to_point(Some(&path), std::ptr::null(), edge / count * width, level * height);
+                }
+            }
+            CGMutablePath::add_line_to_point(Some(&path), std::ptr::null(), width, 0.0);
+        }
+        CGMutablePath::close_subpath(Some(&path));
+        let ink = hex(TEXT);
+        CATransaction::begin();
+        CATransaction::setDisableActions(true);
+        self.shape.setFillColor(Some(&ink.colorWithAlphaComponent(0.13).CGColor()));
+        self.shape.setStrokeColor(Some(&ink.colorWithAlphaComponent(0.3).CGColor()));
+        self.shape.setPath(Some(&path));
+        CATransaction::commit();
     }
 
     pub fn hover_changed(&self, over: bool) {

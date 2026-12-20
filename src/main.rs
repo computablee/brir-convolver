@@ -11,6 +11,7 @@ mod log;
 mod main_queue;
 mod pipeline;
 mod selftest;
+mod spectrum;
 mod state;
 mod surround_test;
 mod ui;

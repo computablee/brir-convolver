@@ -105,6 +105,7 @@ pub fn run(wav_path: &str) -> bool {
     t.directional_folder();
     t.height_routing();
     t.head_tracking_math();
+    t.live_spectrum();
 
     // ---------- Accuracy: stereo routing on the loaded/synthetic set, 7.1 routing on a synthetic set ----------
     let stereo = Routing::make(&set, &roles(2), 1.0);
@@ -623,6 +624,37 @@ impl Tests {
     }
 
     /// Calibration mapping, head rotation, and nearest-direction choice with hysteresis.
+    /// The live spectrum reads a sine at its level and frequency, and forgets an impulse within one window.
+    fn live_spectrum(&mut self) {
+        use crate::spectrum::{Analyzer, FLOOR_DB, TAP};
+        let rate = 48000.0;
+        let play = |x: &[f32]| unsafe { TAP.write([x.as_ptr(); 2], 1, x.len(), rate) };
+        let mut analyzer = Analyzer::new();
+        let mut levels = vec![];
+        TAP.set_enabled(true);
+        let sine: Vec<f32> = (0..8192).map(|i| (std::f64::consts::TAU * 1000.0 * i as f64 / rate).sin() as f32).collect();
+        play(&sine);
+        let fresh = analyzer.bands(20.0, 20000.0, &mut levels);
+        let (band, level) = levels.iter().copied().enumerate().fold((0, f64::MIN), |a, b| if b.1 > a.1 { b } else { a });
+        let centre = 20.0 * 1000f64.powf((band as f64 + 0.5) / levels.len().max(1) as f64);
+        let far = levels.iter().enumerate().filter(|(i, _)| i.abs_diff(band) > 12).map(|(_, v)| *v).fold(f64::MIN, f64::max);
+        self.report(
+            fresh && (centre / 1000.0).log2().abs() < 0.1 && (-3.5..0.5).contains(&level) && far < -80.0,
+            &format!("live spectrum: 0 dBFS 1 kHz sine reads {level:.1} dBFS at {centre:.0} Hz ({far:.0} dBFS an octave away)"),
+        );
+        let stale = !analyzer.bands(20.0, 20000.0, &mut levels);
+        let mut click = vec![0.0f32; 4096 + 64];
+        click[0] = 1.0;
+        play(&click);
+        analyzer.bands(20.0, 20000.0, &mut levels);
+        let after = levels.iter().copied().fold(f64::MIN, f64::max);
+        TAP.set_enabled(false);
+        self.report(
+            stale && after <= FLOOR_DB,
+            &format!("live spectrum: nothing new without new audio; an impulse is gone 85 ms later ({after:.0} dBFS)"),
+        );
+    }
+
     fn head_tracking_math(&mut self) {
         let near = |a: f64, b: f64| (a - b).abs() < 1e-9;
         // Vision's conventions (yaw positive counterclockwise = turning left, pitch positive = nodding down),

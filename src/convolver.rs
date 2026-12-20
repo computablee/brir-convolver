@@ -640,6 +640,8 @@ impl Convolver {
                 r.pos = 0;
             }
         }
+        // SAFETY: the output buffers hold `frames` frames, per the contract.
+        unsafe { crate::spectrum::TAP.write(out.map(|p| p.cast_const()), out_stride, frames, self.sample_rate) };
     }
 
     /// Apply `f` to both ears' samples, store them as Float32, and update the output peaks and clip count.
