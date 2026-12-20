@@ -71,7 +71,7 @@ pub struct Analyzer {
     x: Vec<f64>,
     re: Vec<f64>,
     im: Vec<f64>,
-    /// Running sum of the bins' power, for adding up a band of any width.
+    /// The power below each bin's centre, for adding up a band of any width.
     sums: Vec<f64>,
     seen: usize,
 }
@@ -125,17 +125,20 @@ impl Analyzer {
         // The transform is scaled by 2 and the window halves a sine's peak, so a sine of amplitude 1 peaks at n/2.
         // Its power is spread over the window's main lobe, 1.5 bins wide.
         let scale = (2.0 / n as f64).powi(2) / 1.5;
+        // Each bin's power, then the power below each bin's centre. The power density runs in straight lines from
+        // one bin to the next, so that bands narrower than a bin (the bass) change smoothly, not in steps.
+        self.re[0] = 0.0;
         self.sums[0] = 0.0;
-        for i in 0..n / 2 {
-            let power = if i == 0 { 0.0 } else { self.re[i] * self.re[i] + self.im[i] * self.im[i] };
-            self.sums[i + 1] = self.sums[i] + power * scale;
+        for i in 1..n / 2 {
+            self.re[i] = (self.re[i] * self.re[i] + self.im[i] * self.im[i]) * scale;
+            self.sums[i] = self.sums[i - 1] + 0.5 * (self.re[i - 1] + self.re[i]);
         }
-        // Power below a position in bins, taking each bin's power as spread evenly over its width.
-        let last = (n / 2 - 1) as f64;
+        let last = n / 2 - 1;
         let below = |bin: f64| {
-            let t = (bin + 0.5).clamp(0.0, last);
-            let i = t as usize;
-            self.sums[i] + (t - i as f64) * (self.sums[i + 1] - self.sums[i])
+            let t = bin.clamp(0.0, last as f64);
+            let i = (t as usize).min(last - 1);
+            let f = t - i as f64;
+            self.sums[i] + f * (self.re[i] + 0.5 * f * (self.re[i + 1] - self.re[i]))
         };
         let count = ((f_max / f_min).log2() * BANDS_PER_OCTAVE).round() as usize;
         let edge = |i: usize| f_min * (f_max / f_min).powf(i as f64 / count as f64) / rate * n as f64;

@@ -231,7 +231,7 @@ impl Scene {
                      unity. Solid = same-side ear, dashed = opposite ear."
                 });
                 self.update_curves(&a);
-                self.draw_response()
+                self.draw_response_grid()
             }
             Tab::Decay => {
                 heading("Energy decay (Schroeder integral) over the 1 ms peak envelope", TOP);
@@ -273,10 +273,17 @@ impl Scene {
         }
     }
 
-    fn draw_response(&self) {
+    fn draw_response_grid(&self) {
         let p = self.response_plot();
         p.draw_log_frequency_axis();
         p.draw_y_grid(if p.y_range.1 - p.y_range.0 > 45.0 { 10.0 } else { 5.0 }, " dB", Some(0.0));
+    }
+
+    /// The response curves, which are drawn by a view of their own so that the live spectrum can lie beneath them.
+    fn draw_response_lines(&mut self) {
+        let Some(a) = self.analysis.clone().filter(|_| self.choices.tab == Tab::Response) else { return };
+        self.update_curves(&a);
+        let p = self.response_plot();
         let off = self.offset();
         let mut ends = vec![];
         clipped(rect(p.x0 - 2.0, p.y0 - 2.0, p.x1 - p.x0 + 4.0, p.y1 - p.y0 + 4.0), || {
@@ -596,7 +603,7 @@ define_class!(
     #[unsafe(super(NSView, NSResponder, NSObject))]
     #[thread_kind = MainThreadOnly]
     #[name = "BRIRAnalysisView"]
-    #[ivars = (Shared, bool)]
+    #[ivars = (Shared, Layer)]
     struct AnalysisView;
 
     impl AnalysisView {
@@ -606,20 +613,20 @@ define_class!(
         }
         #[unsafe(method(drawRect:))]
         fn draw_rect(&self, dirty: NSRect) {
-            let (scene, overlay) = self.ivars();
+            let (scene, layer) = self.ivars();
             let mut scene = scene.borrow_mut();
             scene.size = self.bounds().size;
-            if *overlay {
-                scene.draw_hover()
-            } else {
-                scene.draw(dirty)
+            match layer {
+                Layer::Chart => scene.draw(dirty),
+                Layer::Lines => scene.draw_response_lines(),
+                Layer::Hover => scene.draw_hover(),
             }
         }
         #[unsafe(method(setFrameSize:))]
         fn set_frame_size(&self, size: NSSize) {
             // SAFETY: the overridden method.
             let _: () = unsafe { msg_send![super(self), setFrameSize: size] };
-            if !self.ivars().1 {
+            if self.ivars().1 == Layer::Chart {
                 super::changed();
                 self.setNeedsDisplay(true);
             }
@@ -638,16 +645,16 @@ define_class!(
         }
         #[unsafe(method_id(hitTest:))]
         fn hit_test(&self, p: NSPoint) -> Option<Retained<NSView>> {
-            if self.ivars().1 {
-                None
-            } else {
+            if self.ivars().1 == Layer::Chart {
                 // SAFETY: the overridden method.
                 unsafe { msg_send![super(self), hitTest: p] }
+            } else {
+                None
             }
         }
         #[unsafe(method(isAccessibilityElement))]
         fn is_accessibility_element(&self) -> bool {
-            !self.ivars().1
+            self.ivars().1 == Layer::Chart
         }
         #[unsafe(method_id(accessibilityRole))]
         fn accessibility_role(&self) -> Retained<NSString> {
@@ -665,9 +672,20 @@ define_class!(
         }
     }
 );
+/// The analysis is drawn in three views, one on top of the other, with the live spectrum between the first two.
+#[derive(Clone, Copy, PartialEq)]
+enum Layer {
+    /// Everything but what the other two draw; the only one the pointer and VoiceOver meet.
+    Chart,
+    /// The frequency-response curves.
+    Lines,
+    /// What follows the pointer.
+    Hover,
+}
+
 impl AnalysisView {
-    fn new(scene: &Shared, overlay: bool) -> Retained<Self> {
-        let this = Self::alloc(mtm()).set_ivars((scene.clone(), overlay));
+    fn new(scene: &Shared, layer: Layer) -> Retained<Self> {
+        let this = Self::alloc(mtm()).set_ivars((scene.clone(), layer));
         // SAFETY: NSView's initialiser.
         unsafe { msg_send![super(this), init] }
     }
@@ -846,6 +864,7 @@ impl Drop for AnalysisPane {
 pub struct AnalysisPane {
     scene: Shared,
     root: Retained<AnalysisView>,
+    lines: Retained<AnalysisView>,
     overlay: Retained<AnalysisView>,
     tabs: Segments,
     modes: Segments,
@@ -858,7 +877,9 @@ pub struct AnalysisPane {
     live: Retained<NSButton>,
     _live_target: Retained<Target>,
     spectrum: Retained<SpectrumView>,
+    /// The spectrum's fill, and the line along its top.
     shape: Retained<CAShapeLayer>,
+    outline: Retained<CAShapeLayer>,
     analyzer: Analyzer,
     levels: Vec<f64>,
     /// Runs while the live spectrum is in view.
@@ -885,8 +906,9 @@ impl AnalysisPane {
             hover: None,
             size: NSSize::new(MIN_WIDTH, 560.0),
         }));
-        let root = AnalysisView::new(&scene, false);
-        let overlay = AnalysisView::new(&scene, true);
+        let root = AnalysisView::new(&scene, Layer::Chart);
+        let lines = AnalysisView::new(&scene, Layer::Lines);
+        let overlay = AnalysisView::new(&scene, Layer::Hover);
         parent.addSubview(&root);
         let tabs = Segments::new(&root, "Chart", &TABS.map(|t| (t.1, t.2)), |v| {
             choose(|c| c.tab = TABS[v.parse::<usize>().unwrap_or(0)].0)
@@ -919,7 +941,7 @@ impl AnalysisPane {
         // SAFETY: the target is set just below.
         let live = unsafe { NSButton::checkboxWithTitle_target_action(&ns("Live spectrum"), None, None, mtm()) };
         live.setToolTip(Some(&ns(
-            "Shade the spectrum of what is playing right now behind the curves: the output in twelfth-octave bands, \
+            "Shade the spectrum of what is playing right now behind the curves: the output at twelfth-octave resolution, \
              from −90 dBFS at the bottom of the chart to 0 dBFS at the top.",
         )));
         let live_target = Target::new();
@@ -927,13 +949,17 @@ impl AnalysisPane {
         live_target.attach(&live);
         root.addSubview(&live);
         let shape = CAShapeLayer::new();
-        shape.setLineWidth(1.0);
+        let outline = CAShapeLayer::new();
+        outline.setLineWidth(1.0);
+        outline.setFillColor(None);
+        shape.addSublayer(&outline);
         // SAFETY: NSView's initialiser.
         let spectrum: Retained<SpectrumView> = unsafe { msg_send![SpectrumView::alloc(mtm()), init] };
         spectrum.setLayer(Some(&shape));
         spectrum.setWantsLayer(true);
         spectrum.setHidden(true);
         root.addSubview(&spectrum);
+        root.addSubview(&lines);
         let legend = (0..4)
             .map(|_| {
                 let this = LegendItem::alloc(mtm()).set_ivars((Cell::new(0), Cell::new(false)));
@@ -969,6 +995,7 @@ impl AnalysisPane {
         AnalysisPane {
             scene,
             root,
+            lines,
             overlay,
             tabs,
             modes,
@@ -982,6 +1009,7 @@ impl AnalysisPane {
             _live_target: live_target,
             spectrum,
             shape,
+            outline,
             analyzer: Analyzer::new(),
             levels: vec![],
             timer: None,
@@ -1100,6 +1128,9 @@ impl AnalysisPane {
             }
         }
         self.overlay.setFrame(self.root.bounds());
+        self.lines.setFrame(self.root.bounds());
+        self.lines.setHidden(!on(Tab::Response));
+        self.lines.setNeedsDisplay(true);
         self.root.setNeedsDisplay(true);
         self.overlay.setNeedsDisplay(true);
         drop(scene);
@@ -1117,6 +1148,7 @@ impl AnalysisPane {
             Some(timer) => {
                 timer.invalidate();
                 self.shape.setPath(None);
+                self.outline.setPath(None);
             }
             None => self.timer = Some(every(1.0 / SPECTRUM_RATE, 0.004, spectrum_tick)),
         }
@@ -1129,27 +1161,56 @@ impl AnalysisPane {
             return;
         }
         let NSSize { width, height } = self.spectrum.bounds().size;
-        let count = self.levels.len() as f64;
+        let count = self.levels.len();
+        if count < 2 {
+            return;
+        }
+        // One point at the middle of each band, joined by a smooth curve (a Catmull-Rom spline). The layer's origin
+        // is at the bottom left.
+        let x = |i: usize| (i as f64 + 0.5) / count as f64 * width;
+        let y = |i: usize| (1.0 - self.levels[i.min(count - 1)] / spectrum::FLOOR_DB).clamp(0.0, 1.0) * height;
+        let none = std::ptr::null();
         let path = CGMutablePath::new();
+        // The fill is closed along the bottom; the outline is the curve alone.
+        let outline = CGMutablePath::new();
         // SAFETY: no transform is passed.
         unsafe {
-            // The layer's origin is at the bottom left.
-            CGMutablePath::move_to_point(Some(&path), std::ptr::null(), 0.0, 0.0);
-            for (i, db) in self.levels.iter().enumerate() {
-                let level = (1.0 - db / spectrum::FLOOR_DB).clamp(0.0, 1.0);
-                for edge in [i as f64, i as f64 + 1.0] {
-                    CGMutablePath::add_line_to_point(Some(&path), std::ptr::null(), edge / count * width, level * height);
+            CGMutablePath::move_to_point(Some(&path), none, 0.0, 0.0);
+            CGMutablePath::add_line_to_point(Some(&path), none, 0.0, y(0));
+            CGMutablePath::add_line_to_point(Some(&path), none, x(0), y(0));
+            CGMutablePath::move_to_point(Some(&outline), none, 0.0, y(0));
+            CGMutablePath::add_line_to_point(Some(&outline), none, x(0), y(0));
+            let step = width / count as f64;
+            for i in 0..count - 1 {
+                let before = y(i.saturating_sub(1));
+                let (from, to, after) = (y(i), y(i + 1), y(i + 2));
+                let c1 = (from + (to - before) / 6.0).clamp(0.0, height);
+                let c2 = (to - (after - from) / 6.0).clamp(0.0, height);
+                for p in [&path, &outline] {
+                    CGMutablePath::add_curve_to_point(
+                        Some(p),
+                        none,
+                        x(i) + step / 3.0,
+                        c1,
+                        x(i + 1) - step / 3.0,
+                        c2,
+                        x(i + 1),
+                        to,
+                    );
                 }
             }
-            CGMutablePath::add_line_to_point(Some(&path), std::ptr::null(), width, 0.0);
+            CGMutablePath::add_line_to_point(Some(&outline), none, width, y(count));
+            CGMutablePath::add_line_to_point(Some(&path), none, width, y(count));
+            CGMutablePath::add_line_to_point(Some(&path), none, width, 0.0);
         }
         CGMutablePath::close_subpath(Some(&path));
         let ink = hex(TEXT);
         CATransaction::begin();
         CATransaction::setDisableActions(true);
         self.shape.setFillColor(Some(&ink.colorWithAlphaComponent(0.13).CGColor()));
-        self.shape.setStrokeColor(Some(&ink.colorWithAlphaComponent(0.3).CGColor()));
+        self.outline.setStrokeColor(Some(&ink.colorWithAlphaComponent(0.3).CGColor()));
         self.shape.setPath(Some(&path));
+        self.outline.setPath(Some(&outline));
         CATransaction::commit();
     }
 
