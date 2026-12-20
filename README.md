@@ -6,6 +6,8 @@ of ASH Toolset directional BRIRs (7.1.4 with height speakers). It virtualises th
 built-in surround audio device (see [Surround](#surround)). It can also run alongside a system-wide EQ app such as
 GraphWorks EQ, with the EQ applied after the BRIR (see [Using it with GraphWorks EQ](#using-it-with-graphworks-eq)).
 
+![The BRIR Convolver while running](Screenshots/brir-convolver.gif)
+
 ## Signal flow
 
 ```
