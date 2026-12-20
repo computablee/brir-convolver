@@ -1,6 +1,6 @@
-//! The BRIR Analysis window: figures and charts of the loaded BRIR.
+//! The analysis of the loaded BRIR, which fills most of the main window: figures, then a choice of charts.
 
-use super::kit::{draw_truncated, mtm, ns, rect, Action, Target};
+use super::kit::{draw_truncated, mtm, ns, rect, tint, Action, Target};
 use super::plot::*;
 use crate::analysis::{ramp, IrAnalysis, SPEC_RANGE};
 use crate::brir::SpeakerPair;
@@ -24,12 +24,12 @@ enum Tab {
     Impulse,
 }
 const TABS: [(Tab, &str, f64); 4] = [
-    (Tab::Response, "Frequency response", 148.0),
-    (Tab::Decay, "Reverb decay", 124.0),
-    (Tab::Spectrogram, "Spectrogram", 124.0),
-    (Tab::Impulse, "Impulse", 124.0),
+    (Tab::Response, "Frequency response", 130.0),
+    (Tab::Decay, "Reverb decay", 130.0),
+    (Tab::Spectrogram, "Spectrogram", 130.0),
+    (Tab::Impulse, "Impulse", 130.0),
 ];
-const MODES: [(&str, f64); 2] = [("4 paths", 125.0), ("Ear sum (mono in)", 135.0)];
+const MODES: [(&str, f64); 2] = [("4 paths", 82.0), ("Ear sum", 82.0)];
 const SMOOTHING: [(f64, &str); 5] = [
     (1.0 / 48.0, "1/48 oct"),
     (1.0 / 24.0, "1/24 oct"),
@@ -48,10 +48,15 @@ const EARS: [usize; 2] = [4, 5];
 /// Row 1: left ear (L→L, R→L); row 2: right ear (L→R, R→R).
 const CELLS: [usize; 4] = [0, 2, 1, 3];
 
-const PAD: f64 = 18.0;
-const TOP: f64 = 160.0; // where the tab's content starts
+const PAD: f64 = 16.0;
+const TILE: f64 = 75.0; // height of the figures at the top
+const TABS_Y: f64 = PAD + TILE + 14.0;
+const TOP: f64 = TABS_Y + 24.0 + 12.0; // where the tab's content starts
+/// The narrowest the charts and their controls fit in.
+pub const MIN_WIDTH: f64 = 776.0;
 
 /// What the user has chosen here; kept while the app runs, even with the window closed.
+#[derive(Clone)]
 pub struct Choices {
     tab: Tab,
     ears: bool,
@@ -184,37 +189,27 @@ impl Scene {
 
     fn draw(&mut self, dirty: NSRect) {
         fill(&hex(SURFACE), dirty, 0.0);
-        // SAFETY: constants exported by AppKit.
-        let (semibold, medium) = unsafe { (NSFontWeightSemibold, NSFontWeightMedium) };
-        draw(&weighted("BRIR analysis", 20.0, semibold, TEXT), PAD, PAD, Anchor::TopLeading);
-        let mut room = self.width() - 520.0 - 8.0;
-        if self.pairs.len() > 1 {
-            room -= 138.0;
-        }
-        draw_truncated(&label(&self.info, 10.0, TEXT2), PAD, PAD + 26.0, room);
+        // SAFETY: a constant exported by AppKit.
+        let medium = unsafe { NSFontWeightMedium };
         let Some(a) = self.analysis.clone() else {
             let s = if self.analyzing {
                 "Analyzing impulse response…"
             } else {
-                "Load a BRIR in the main window to see its analysis."
+                "Drop a BRIR here, or choose one above, to see its analysis."
             };
-            return draw(
-                &label(s, 13.0, TEXT2),
-                self.size.width / 2.0,
-                (71.0 + self.bottom()) / 2.0,
-                Anchor::Center,
-            );
+            return draw(&label(s, 13.0, TEXT2), self.size.width / 2.0, self.size.height / 2.0, Anchor::Center);
         };
         let tile_width = (self.width() - 50.0) / 6.0;
         for (i, [title, value, unit, note]) in tiles(&a).iter().enumerate() {
             let x = PAD + i as f64 * (tile_width + 10.0);
-            fill(&hex(SURFACE2), rect(x, 71.0, tile_width, 75.0), 10.0);
-            draw(&tracked(&title.to_uppercase(), 9.5, 0.8, MUTED), x + 12.0, 80.0, Anchor::TopLeading);
+            let room = tile_width - 20.0;
+            fill(&hex(SURFACE2), rect(x, PAD, tile_width, TILE), 10.0);
+            draw_truncated(&weighted(title, 11.0, medium, TEXT2), x + 10.0, PAD + 8.0, room);
             let value = super::kit::styled(value, &rounded_digits(22.0), &hex(TEXT));
-            draw(&value, x + 12.0, 95.0, Anchor::TopLeading);
-            let unit_x = x + 12.0 + value.size().width.ceil() + 3.0;
-            draw(&label(unit, 11.0, TEXT2), unit_x, 95.0 + 8.5, Anchor::TopLeading);
-            draw(&label(note, 10.0, MUTED), x + 12.0, 124.0, Anchor::TopLeading);
+            draw(&value, x + 10.0, PAD + 24.0, Anchor::TopLeading);
+            let unit_x = x + 10.0 + value.size().width.ceil() + 3.0;
+            draw(&label(unit, 11.0, TEXT2), unit_x, PAD + 32.5, Anchor::TopLeading);
+            draw_truncated(&label(note, 10.0, MUTED), x + 10.0, PAD + 54.0, room);
         }
         let card = |r| fill(&hex_alpha(SURFACE2, 0.55), r, 12.0);
         let heading = |s: &str, y| draw(&weighted(s, 12.0, medium, TEXT2), PAD, y, Anchor::TopLeading);
@@ -252,7 +247,6 @@ impl Scene {
                 self.draw_spectrograms(&a)
             }
             Tab::Impulse => {
-                // SAFETY: a constant exported by AppKit.
                 draw(&label("Window", 12.0, TEXT), PAD, TOP + 12.0, Anchor::Leading);
                 card(self.card());
                 footnote(
@@ -449,7 +443,7 @@ impl Scene {
     /// Crosshair, markers and tooltip at the pointer, drawn on a layer of their own over the charts.
     fn draw_hover(&self) {
         let (Some(h), Some(a)) = (self.hover, &self.analysis) else { return };
-        let line = white(0.25);
+        let line = tint(0.3);
         let within = |card: NSRect| {
             let NSRect { origin: o, size: s } = card;
             rect(o.x + 8.0, o.y + 10.0, s.width - 16.0, s.height - 20.0)
@@ -683,7 +677,8 @@ impl AnalysisView {
         if before != after {
             self.setNeedsDisplayInRect(scene.borrow().band_card());
         }
-        super::hover_changed(p.is_some());
+        let over = p.is_some();
+        super::with_main(|m| m.dashboard.analysis.hover_changed(over));
     }
 }
 
@@ -705,7 +700,7 @@ define_class!(
         fn draw_rect(&self, _: NSRect) {
             let s = self.ivars().0.get();
             segment((1.0, 7.0), (23.0, 7.0)).stroke_series(s, 2.0);
-            draw(&label(series_name(s), 11.5, TEXT2), 30.0, 7.0, Anchor::Leading);
+            draw(&label(legend_name(s), 11.5, TEXT2), 30.0, 7.0, Anchor::Leading);
         }
         #[unsafe(method(mouseUp:))]
         fn mouse_up(&self, e: &NSEvent) {
@@ -746,12 +741,18 @@ impl LegendItem {
     }
 }
 
+/// A series as the legend names it; the full name is its tooltip.
+fn legend_name(s: usize) -> &'static str {
+    crate::analysis::SHORT_NAMES.get(s).copied().unwrap_or_else(|| series_name(s))
+}
+
 /// Change what's shown.
 fn choose(f: impl FnOnce(&mut Choices)) {
-    super::with_analysis(|w| {
-        f(&mut w.scene.borrow_mut().choices);
-        w.refresh();
-    })
+    super::with_main(|m| {
+        let pane = &mut m.dashboard.analysis;
+        f(&mut pane.scene.borrow_mut().choices);
+        pane.refresh();
+    });
 }
 
 struct Segments {
@@ -807,8 +808,7 @@ impl Menu {
     }
 }
 
-pub struct AnalysisWindow {
-    pub window: Retained<NSWindow>,
+pub struct AnalysisPane {
     scene: Shared,
     root: Retained<AnalysisView>,
     overlay: Retained<AnalysisView>,
@@ -821,12 +821,11 @@ pub struct AnalysisWindow {
     preamp: Retained<NSButton>,
     _preamp_target: Retained<Target>,
     legend: Vec<Retained<LegendItem>>,
-    smoothing_label: Retained<NSTextField>,
     spinner: Retained<NSProgressIndicator>,
 }
 
-impl AnalysisWindow {
-    pub fn new(window: Retained<NSWindow>, choices: Choices) -> AnalysisWindow {
+impl AnalysisPane {
+    pub fn new(parent: &NSView, choices: Choices) -> AnalysisPane {
         let scene = Rc::new(RefCell::new(Scene {
             choices,
             info: String::new(),
@@ -840,13 +839,11 @@ impl AnalysisWindow {
             curves_for: (0, 0),
             pictures: vec![],
             hover: None,
-            size: NSSize::new(1180.0, 748.0),
+            size: NSSize::new(MIN_WIDTH, 560.0),
         }));
         let root = AnalysisView::new(&scene, false);
         let overlay = AnalysisView::new(&scene, true);
-        // SAFETY: a constant exported by AppKit.
-        root.setAppearance(NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua }).as_deref());
-        window.setContentView(Some(&root));
+        parent.addSubview(&root);
         let tabs = Segments::new(&root, "Chart", &TABS.map(|t| (t.1, t.2)), |v| {
             choose(|c| c.tab = TABS[v.parse::<usize>().unwrap_or(0)].0)
         });
@@ -856,7 +853,10 @@ impl AnalysisWindow {
         });
         let smoothing = Menu::new(&root, "Smoothing", |v| choose(|c| c.smoothing = v.parse().unwrap_or(1)));
         smoothing.set(&SMOOTHING.map(|s| s.1));
-        smoothing.control.setFont(Some(&NSFont::systemFontOfSize(12.0)));
+        smoothing.control.setToolTip(Some(&ns("Smoothing of the curves, as a fraction of an octave")));
+        modes.control.setToolTip(Some(&ns(
+            "4 paths: each speaker to each ear. Ear sum: what each ear receives when both speakers play the same signal.",
+        )));
         let pair = Menu::new(&root, "Speaker pair", |v| {
             let i: usize = v.parse().unwrap_or(0);
             act(move |s| {
@@ -867,20 +867,17 @@ impl AnalysisWindow {
         });
         // SAFETY: the target is set just below.
         let preamp = unsafe { NSButton::checkboxWithTitle_target_action(&ns(""), None, None, mtm()) };
-        preamp.setFont(Some(&NSFont::systemFontOfSize(12.0)));
+        preamp.setTitle(&ns("Include preamp"));
         let preamp_target = Target::new();
         preamp_target.set(Action::Flag(|on| choose(|c| c.include_preamp = on)));
         preamp_target.attach(&preamp);
         root.addSubview(&preamp);
-        let smoothing_label = NSTextField::labelWithString(&ns("Smoothing"), mtm());
-        smoothing_label.setFont(Some(&NSFont::systemFontOfSize(12.0)));
-        root.addSubview(&smoothing_label);
         let legend = (0..4)
             .map(|_| {
                 let this = LegendItem::alloc(mtm()).set_ivars((Cell::new(0), Cell::new(false)));
                 // SAFETY: NSView's initialiser.
                 let item: Retained<LegendItem> = unsafe { msg_send![super(this), init] };
-                item.setToolTip(Some(&ns("Click to show/hide")));
+
                 root.addSubview(&item);
                 item
             })
@@ -907,8 +904,7 @@ impl AnalysisWindow {
                 None,
             ));
         }
-        AnalysisWindow {
-            window,
+        AnalysisPane {
             scene,
             root,
             overlay,
@@ -921,14 +917,20 @@ impl AnalysisWindow {
             preamp,
             _preamp_target: preamp_target,
             legend,
-            smoothing_label,
             spinner,
         }
     }
 
-    /// Keep what was chosen for the next time the window opens.
-    pub fn take_choices(&self) -> Choices {
-        std::mem::replace(&mut self.scene.borrow_mut().choices, Choices::new())
+    /// Where it is in the view it was made in.
+    pub fn set_frame(&self, frame: NSRect) {
+        if self.root.frame() != frame {
+            self.root.setFrame(frame)
+        }
+    }
+
+    /// What was chosen, for the next time the window opens.
+    pub fn choices(&self) -> Choices {
+        self.scene.borrow().choices.clone()
     }
 
     pub fn update(&mut self, s: &AppState) {
@@ -971,25 +973,23 @@ impl AnalysisWindow {
         let on = |t: Tab| ready && c.tab == t;
         let right = scene.size.width - PAD;
         let tab = TABS.iter().position(|t| t.0 == c.tab).unwrap_or(0);
-        self.tabs.show(tab, true, right - 520.0, PAD + 2.0);
+        self.tabs.show(tab, ready, PAD, TABS_Y);
         if self.pairs_shown != scene.pairs {
             self.pairs_shown.clone_from(&scene.pairs);
             self.pair.set(&scene.pairs.iter().map(|p| p.label()).collect::<Vec<_>>());
         }
         let pair = scene.pairs.iter().position(|p| *p == scene.pair).unwrap_or(0);
-        self.pair.show(pair, scene.pairs.len() > 1, right - 520.0 - 8.0 - 130.0, PAD + 2.0, 130.0);
+        self.pair.show(pair, ready && scene.pairs.len() > 1, right - 140.0, TABS_Y, 140.0);
 
         self.modes.show(c.ears as usize, on(Tab::Response), PAD, TOP);
-        self.smoothing.show(c.smoothing, on(Tab::Response), 370.0, TOP, 97.0);
-        self.smoothing_label.setHidden(!on(Tab::Response));
-        self.smoothing_label.setFrame(rect(299.0, TOP + 4.5, 70.0, 15.0));
+        self.smoothing.show(c.smoothing, on(Tab::Response), PAD + 174.0, TOP, 97.0);
         self.preamp.setHidden(!on(Tab::Response));
-        self.preamp.setTitle(&ns(&format!("Include preamp ({:.1} dB)", scene.preamp_db)));
+        let help = format!("Shift the curves by the preamp's current gain ({:.1} dB)", scene.preamp_db);
+        self.preamp.setToolTip(Some(&ns(&help)));
         self.preamp.setState(c.include_preamp as isize);
         let size = self.preamp.fittingSize();
-        self.preamp.setFrame(
-            self.preamp.frameForAlignmentRect(rect(490.0, TOP + 12.0 - size.height / 2.0, size.width, size.height)),
-        );
+        let preamp = rect(PAD + 283.0, TOP + 12.0 - size.height / 2.0, size.width, size.height);
+        self.preamp.setFrame(self.preamp.frameForAlignmentRect(preamp));
         self.windows.show(c.window, on(Tab::Impulse), 72.0, TOP);
 
         let series = if ready && c.tab != Tab::Spectrogram { scene.series() } else { &[] };
@@ -998,7 +998,8 @@ impl AnalysisWindow {
         for (i, item) in self.legend.iter().enumerate().rev() {
             item.setHidden(i >= series.len());
             let Some(&s) = series.get(i) else { continue };
-            let width = 30.0 + label(series_name(s), 11.5, TEXT2).size().width.ceil();
+            let width = 30.0 + label(legend_name(s), 11.5, TEXT2).size().width.ceil();
+            item.setToolTip(Some(&ns(&format!("{}: click to show or hide", series_name(s)))));
             x -= width;
             item.setFrame(rect(x, y, width, 14.0));
             x -= 14.0;
@@ -1010,7 +1011,7 @@ impl AnalysisWindow {
 
         let waiting = !ready && scene.analyzing;
         let text = label("Analyzing impulse response…", 13.0, TEXT2).size().width;
-        let (cx, cy) = (scene.size.width / 2.0 - text / 2.0 - 24.0, (71.0 + scene.bottom()) / 2.0 - 8.0);
+        let (cx, cy) = (scene.size.width / 2.0 - text / 2.0 - 24.0, scene.size.height / 2.0 - 8.0);
         self.spinner.setFrame(rect(cx, cy, 16.0, 16.0));
         // SAFETY: the sender may be nil.
         unsafe {

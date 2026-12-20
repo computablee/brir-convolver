@@ -26,17 +26,10 @@ pub struct Row {
     lead: Vec<Elem>,
     pub columns: Vec<Vec<Line>>,
     trail: Vec<Elem>,
-    /// Space around everything, between elements, between trailing elements, and between columns.
-    pad: f64,
+    /// Space between elements, between trailing elements, and between columns.
     gap: f64,
     trail_gap: f64,
     column_gap: f64,
-    /// Width of the first column, if it isn't flexible.
-    fixed: Option<f64>,
-    /// Empty space the columns leave at their right.
-    margin: f64,
-    /// Files can be dropped here.
-    drop: bool,
     joined: bool,
     steppers: bool,
 }
@@ -47,15 +40,11 @@ impl Row {
             lead: vec![],
             columns: vec![column],
             trail: vec![],
-            pad: 0.0,
             gap: 8.0,
             trail_gap: 8.0,
             column_gap: 16.0,
-            fixed: None,
             joined: false,
             steppers: false,
-            margin: 0.0,
-            drop: false,
         }
     }
     pub fn lead(mut self, e: Vec<Elem>) -> Row {
@@ -70,10 +59,6 @@ impl Row {
         self.trail_gap = g;
         self
     }
-    pub fn fixed(mut self, w: f64) -> Row {
-        self.fixed = Some(w);
-        self
-    }
     /// Put it directly below the row before, without a line between them.
     pub fn joined(mut self) -> Row {
         self.joined = true;
@@ -83,14 +68,6 @@ impl Row {
     pub fn steppers(mut self) -> Row {
         self.steppers = true;
         self.joined()
-    }
-    pub fn margin(mut self, w: f64) -> Row {
-        self.margin = w;
-        self
-    }
-    pub fn drop_area(mut self, pad: f64, gap: f64) -> Row {
-        (self.pad, self.gap, self.trail_gap, self.drop) = (pad, gap, gap, true);
-        self
     }
     fn elems(&self) -> impl Iterator<Item = &Elem> {
         let lines = self.columns.iter().flatten().flat_map(|l| match l {
@@ -140,7 +117,7 @@ impl RowView {
     /// Place everything with the row's top left at (x, y); returns the height without the separator.
     fn layout(&self, x: f64, y: f64, width: f64, next_joined: bool) -> f64 {
         let r = &self.row;
-        let edge = 10.0 + r.pad;
+        let edge = 10.0;
         let (left, right) = (x + edge, x + width - edge);
         let inner = right - left;
         let top = y + if r.joined { 0.0 } else { edge };
@@ -164,18 +141,13 @@ impl RowView {
             .iter()
             .map(|w| w.size(inner))
             .collect();
-        let mut trail: Vec<NSSize> = self.widgets[trail_at..].iter().map(|w| w.size(inner)).collect();
+        let trail: Vec<NSSize> = self.widgets[trail_at..].iter().map(|w| w.size(inner)).collect();
         let lead_width: f64 = lead.iter().map(|s| s.width + r.gap).sum();
         let trail_width: f64 =
             trail.iter().map(|s| s.width + r.trail_gap).sum::<f64>() + if trail.is_empty() { 0.0 } else { r.gap - r.trail_gap };
         let n = r.columns.len() as f64;
-        let mut flexible = (inner - lead_width - trail_width - r.margin - r.column_gap * (n - 1.0)) / n;
-        // When space is short, a wide button gives up some of its own.
-        if let Some(wide) = trail.last_mut().filter(|s| s.width > flexible && r.drop) {
-            let each = (wide.width + flexible) / 2.0;
-            (wide.width, flexible) = (each, each);
-        }
-        let column_width = r.fixed.unwrap_or(flexible).max(40.0);
+        let flexible = (inner - lead_width - trail_width - r.column_gap * (n - 1.0)) / n;
+        let column_width = flexible.max(40.0);
 
         // Measure the columns' lines: (height, sizes).
         let mut at = columns_at;
@@ -279,10 +251,10 @@ define_class!(
         }
         #[unsafe(method(setFrameSize:))]
         fn set_frame_size(&self, size: NSSize) {
-            let before = self.frame().size.width;
+            let before = self.frame().size;
             // SAFETY: the overridden method.
             let _: () = unsafe { msg_send![super(self), setFrameSize: size] };
-            if before != size.width {
+            if before != size {
                 (self.ivars().resized)()
             }
         }
@@ -322,10 +294,21 @@ define_class!(
     }
 );
 impl FormView {
+    /// Where files can be dropped, which is outlined while one is dragged over it.
+    pub fn set_drop_area(&self, area: NSRect) {
+        let iv = self.ivars();
+        if iv.drop.replace(area) != area {
+            iv.outline.setFrame(area);
+        }
+    }
     fn target(&self, i: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
         let p = self.convertPoint_fromView(i.draggingLocation(), None);
         let inside = self.mouse_inRect(p, self.ivars().drop.get());
-        self.ivars().outline.setHidden(!inside);
+        let outline = &self.ivars().outline;
+        if inside && outline.isHidden() {
+            self.addSubview(outline); // in front of views added since
+        }
+        outline.setHidden(!inside);
         if inside {
             NSDragOperation::Copy
         } else {
@@ -367,21 +350,26 @@ pub struct Form {
     sections: Vec<SectionView>,
 }
 
+/// An empty view with its origin at the top left, which reports changes of its width and takes dropped files.
+pub fn canvas(resized: fn(), dropped: fn(&Path)) -> Retained<FormView> {
+    let mtm = mtm();
+    // SAFETY: NSView's initialisers.
+    let (doc, outline) = unsafe {
+        let outline: Retained<DropOutline> = msg_send![DropOutline::alloc(mtm), init];
+        let ivars = FormIvars { drop: Cell::new(NSRect::ZERO), outline: outline.clone(), resized, dropped };
+        let this = FormView::alloc(mtm).set_ivars(ivars);
+        let doc: Retained<FormView> = msg_send![super(this), init];
+        doc.registerForDraggedTypes(&NSArray::from_slice(&[NSPasteboardTypeFileURL]));
+        (doc, outline)
+    };
+    outline.setHidden(true);
+    doc.addSubview(&outline);
+    doc
+}
+
 impl Form {
     pub fn new(resized: fn(), dropped: fn(&Path)) -> Form {
-        let mtm = mtm();
-        // SAFETY: NSView's initialisers.
-        let (doc, outline) = unsafe {
-            let outline: Retained<DropOutline> = msg_send![DropOutline::alloc(mtm), init];
-            let ivars = FormIvars { drop: Cell::new(NSRect::ZERO), outline: outline.clone(), resized, dropped };
-            let this = FormView::alloc(mtm).set_ivars(ivars);
-            let doc: Retained<FormView> = msg_send![super(this), init];
-            doc.registerForDraggedTypes(&NSArray::from_slice(&[NSPasteboardTypeFileURL]));
-            (doc, outline)
-        };
-        outline.setHidden(true);
-        doc.addSubview(&outline);
-        Form { doc, sections: vec![] }
+        Form { doc: canvas(resized, dropped), sections: vec![] }
     }
 
     /// Show `sections`; the same sections are expected every time, though their rows may differ.
@@ -437,12 +425,6 @@ impl Form {
             for (i, r) in s.rows.iter().enumerate() {
                 let next_joined = s.rows.get(i + 1).is_some_and(|r| r.row.joined);
                 let h = r.layout(x, y, card_width, next_joined);
-                if r.row.drop {
-                    let area = rect(x + 10.0, y + 10.0, card_width - 20.0, h - 20.0);
-                    let iv = self.doc.ivars();
-                    iv.drop.set(area);
-                    iv.outline.setFrame(area);
-                }
                 y += h;
                 let line = i + 1 < n && !next_joined;
                 r.separator.setHidden(!line);

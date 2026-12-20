@@ -1,38 +1,55 @@
-//! What the main window shows, as a description of rows built from the state.
+//! The Settings window: what is set up once and then left alone, in panes chosen from the window's toolbar.
 
-use super::form::{Form, Line, Row, Section};
+use super::form::{scroll_view, Form, Line, Row, Section};
 use super::kit::*;
 use crate::brir::{join, ChannelOrder, Direction, Speaker, SpeakerOrder};
 use crate::ca::DeviceInfo;
+use crate::defaults;
 use crate::head::DirectionRounding;
 use crate::head_tracking::HeadTracking;
 use crate::state::{self, act, AppState, BLOCK_SIZES, LFE_CHOICES, SYSTEM_DEFAULT};
 use crate::surround_test;
 use crate::virtual_device;
-use std::path::Path;
+use objc2::rc::Retained;
+use objc2::runtime::{AnyObject, ProtocolObject};
+use objc2::{define_class, msg_send, sel, MainThreadOnly};
+use objc2_app_kit::*;
+use objc2_foundation::*;
 
-pub fn new_form(resized: fn()) -> Form {
-    Form::new(resized, dropped)
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Pane {
+    Audio,
+    HeadTracking,
+    Advanced,
+    Diagnostics,
 }
-fn dropped(path: &Path) {
-    let path = path.to_path_buf();
-    act(move |s| s.load_ir(&path, false))
-}
-
-/// Things only the window knows.
-pub struct Local {
-    pub positions_open: bool,
-    pub sounds: Vec<String>,
-    pub driver_bundled: bool,
-}
-impl Local {
-    pub fn new() -> Local {
-        Local {
-            positions_open: false,
-            sounds: surround_test::available_sounds(),
-            driver_bundled: virtual_device::is_bundled(),
+impl Pane {
+    const ALL: [Pane; 4] = [Pane::Audio, Pane::HeadTracking, Pane::Advanced, Pane::Diagnostics];
+    /// Title, SF Symbol and identifier.
+    fn names(self) -> (&'static str, &'static str, &'static str) {
+        match self {
+            Pane::Audio => ("Audio", "hifispeaker.2", "audio"),
+            Pane::HeadTracking => ("Head Tracking", "person.fill.viewfinder", "head"),
+            Pane::Advanced => ("Advanced", "gearshape.2", "advanced"),
+            Pane::Diagnostics => ("Diagnostics", "speedometer", "diagnostics"),
         }
     }
+    fn from_id(id: &str) -> Option<Pane> {
+        Pane::ALL.into_iter().find(|p| p.names().2 == id)
+    }
+    /// The pane that was open last.
+    pub fn last() -> Pane {
+        defaults::string(LAST_PANE).and_then(|id| Pane::from_id(&id)).unwrap_or(Pane::Audio)
+    }
+}
+const LAST_PANE: &str = "settingsPane";
+const WIDTH: f64 = 660.0;
+
+/// Things only the window knows.
+struct Local {
+    positions_open: bool,
+    sounds: Vec<String>,
+    driver_bundled: bool,
 }
 
 fn note(key: &str, s: impl Into<String>) -> Row {
@@ -42,7 +59,7 @@ fn warning(key: &str, s: impl Into<String>) -> Row {
     Row::new(key, vec![Line::One(text(Font::Caption, Ink::Orange, s))])
 }
 fn switch_line(label: &str, on: bool, enabled: bool, f: fn(bool)) -> Line {
-    Line::Split(body(label), Elem::Switch { label: label.into(), on, enabled, action: Action::Flag(f) })
+    Line::Split(body(label), Elem::Switch { label: label.into(), on, enabled, big: false, action: Action::Flag(f) })
 }
 fn switch(label: &'static str, on: bool, enabled: bool, f: fn(bool)) -> Row {
     Row::new(label, vec![switch_line(label, on, enabled, f)])
@@ -55,7 +72,6 @@ pub fn picker(label: &str, options: Options, selected: &str, enabled: bool, f: f
         enabled,
         help: "",
         action: Action::Pick(f),
-        bordered: false,
     };
     Line::Split(body(label), menu)
 }
@@ -66,40 +82,27 @@ fn choose(label: &'static str, options: Options, selected: &str, enabled: bool, 
     Row::new(label, vec![picker(label, options, selected, enabled, f)])
 }
 
-pub fn sections(s: &AppState, local: &Local) -> Vec<Section> {
-    vec![
-        Section {
-            title: "Impulse response (drop a true-stereo, HeSuVi 14-channel or ASH 16-channel WAV, or a folder of ASH \
-                    directional BRIRs)",
-            rows: impulse_response(s, local),
-        },
-        Section { title: "Head tracking", rows: head_tracking(&s.head) },
-        Section { title: "Input", rows: input(s, local) },
-        Section { title: "Processing", rows: processing(s) },
-        Section { title: "Surround test", rows: test(s, local) },
-        Section { title: "Output", rows: output(s) },
-        Section { title: "Status", rows: status(s) },
-        Section { title: "Advanced", rows: advanced(s) },
-    ]
+fn sections(s: &AppState, local: &Local, pane: Pane) -> Vec<Section> {
+    match pane {
+        Pane::Audio => vec![
+            Section { title: "Surround device", rows: surround_device(s, local) },
+            Section { title: "Input", rows: input(s) },
+            Section { title: "Output", rows: output(s) },
+            Section { title: "Impulse response", rows: impulse_response(s, local) },
+        ],
+        Pane::HeadTracking => vec![Section { title: "Head tracking", rows: head_tracking(&s.head) }],
+        Pane::Advanced => vec![
+            Section { title: "Processing", rows: processing(s) },
+            Section { title: "System audio tap", rows: tap(s) },
+            Section { title: "Speaker test", rows: test(s, local) },
+            Section { title: "General", rows: general(s) },
+        ],
+        Pane::Diagnostics => vec![Section { title: "Status", rows: status(s) }],
+    }
 }
 
 fn impulse_response(s: &AppState, local: &Local) -> Vec<Row> {
-    let mut info = text(Font::Callout, Ink::Primary, &s.ir_info);
-    if let Elem::Text(t) = &mut info {
-        t.max_lines = 2;
-    }
-    let mut lines = vec![Line::One(info)];
-    lines.extend(s.ir_error.iter().map(|e| Line::One(text(Font::Caption, Ink::Red, e))));
-    let ink = if s.ir_error.is_none() { Ink::Accent } else { Ink::Red };
     let mut rows = vec![
-        Row::new("ir", lines)
-            .lead(vec![Elem::Symbol { name: "waveform.path.ecg", ink }])
-            .trail(vec![
-                button("Analysis…", true, super::open_analysis),
-                button("Choose WAV or folder…", true, super::choose_brir),
-            ])
-            .drop_area(8.0, 12.0)
-            .margin(20.0),
         choose(
             "4-channel order",
             ChannelOrder::ALL.map(|o| option(o.label(), o.id())).into(),
@@ -128,7 +131,10 @@ fn impulse_response(s: &AppState, local: &Local) -> Vec<Row> {
             Row::new("positions", vec![Line::One(Elem::Disclosure {
                 title: "Speaker positions (nearest exported direction is used)",
                 open: local.positions_open,
-                action: Action::Click(super::toggle_positions),
+                action: Action::Click(|| {
+                    super::with_settings(|w| w.local.positions_open ^= true);
+                    super::changed()
+                }),
             })]),
         );
         if local.positions_open {
@@ -189,9 +195,9 @@ fn head_tracking(h: &HeadTracking) -> Vec<Row> {
     let toggle = switch_line("Head tracking (webcam)", h.enabled, h.available || h.enabled, |on| {
         act(move |s| s.head.set_enabled(on))
     });
-    let mut first = Row::new("enabled", vec![toggle, Line::One(caption(explanation))]).margin(8.0);
+    let mut first = Row::new("enabled", vec![toggle, Line::One(caption(explanation))]);
     if h.enabled {
-        first = first.margin(0.0).trail(vec![if h.calibrated() {
+        first = first.trail(vec![if h.calibrated() {
             button("Recenter", h.face_visible, || act(|s| s.head.recenter()))
                 .help("Make the direction you're looking right now straight ahead.")
         } else {
@@ -277,10 +283,8 @@ fn pitch_text(p: f64) -> String {
     }
 }
 
-fn input(s: &AppState, local: &Local) -> Vec<Row> {
+fn surround_device(s: &AppState, local: &Local) -> Vec<Row> {
     let installed = s.virtual_device_installed();
-    let tap = s.using_system_tap();
-    let surround = s.wants_surround();
     let mut buttons = vec![];
     if installed {
         buttons.push(button("Uninstall…", true, state::uninstall_virtual_device));
@@ -298,7 +302,7 @@ fn input(s: &AppState, local: &Local) -> Vec<Row> {
             ),
             Line::One(caption(if installed {
                 "Installed. While a surround BRIR is loaded it becomes the macOS output; picking another output in macOS \
-                 sends the convolved audio there instead (e.g. GraphWorks EQ)."
+                 sends the convolved audio there instead (for example to GraphWorks EQ)."
             } else {
                 "Not installed. Installing asks for your password once and restarts Core Audio."
             })),
@@ -307,17 +311,39 @@ fn input(s: &AppState, local: &Local) -> Vec<Row> {
     .trail(buttons)];
     if s.surround_suspended {
         rows.push(
-            warning("suspended", "Surround device paused (see the message under Status).")
+            warning("suspended", "Surround device paused (see Diagnostics for why).")
                 .trail(vec![button("Re-enable", true, || act(AppState::resume_surround)).small()]),
         );
     }
+    rows
+}
+
+/// The devices audio can be captured from: title and identifier.
+pub fn capture_options(s: &AppState) -> Options {
     let mut captures = vec![option("System audio (stereo tap of all apps)", "")];
     captures
         .extend(s.input_devices.iter().map(|d| option(format!("{} ({} ch)", d.name, d.input_channels), &d.uid)));
-    rows.push(choose("Capture", captures, &s.input_uid, true, |uid| {
-        let uid = uid.to_string();
-        act(move |s| s.set_input(uid))
-    }));
+    captures
+}
+pub fn set_capture(uid: &str) {
+    let uid = uid.to_string();
+    act(move |s| s.set_input(uid))
+}
+/// The devices the result can be played to.
+pub fn output_options(s: &AppState) -> Options {
+    let mut outputs = vec![option("System default output", SYSTEM_DEFAULT)];
+    outputs.extend(s.devices.iter().map(|d: &DeviceInfo| option(&d.name, &d.uid)));
+    outputs
+}
+pub fn set_output(uid: &str) {
+    let uid = uid.to_string();
+    act(move |s| s.set_output(uid))
+}
+
+fn input(s: &AppState) -> Vec<Row> {
+    let tap = s.using_system_tap();
+    let surround = s.wants_surround();
+    let mut rows = vec![choose("Capture", capture_options(s), &s.input_uid, true, set_capture)];
     let mut layouts = vec![option("Automatic (device's speaker configuration)", "")];
     layouts.extend(SpeakerOrder::ALL.map(|o| option(o.id(), o.id())));
     let layout = s.input_layout.map_or("", SpeakerOrder::id);
@@ -343,95 +369,47 @@ fn input(s: &AppState, local: &Local) -> Vec<Row> {
              installed, or capture from another multichannel loopback device."
                 .into()
         } else {
-            "Apps play into this device and BRIR Convolver plays the result to the Output below, which must be a different \
+            "Apps play into this device and BRIR Convolver plays the result to the output, which must be a different \
              device (your DAC or GraphWorks EQ, not the system default)."
                 .into()
         },
     ));
-    if !s.routing_info.is_empty() {
-        rows.push(Row::new("routing", vec![Line::One(caption(&s.routing_info).selectable())]));
-    }
     rows
 }
 
 fn processing(s: &AppState) -> Vec<Row> {
-    let reductions = match s.preamp_reductions {
-        0 => String::new(),
-        n => format!(" Lowered {n}× since the last reset."),
-    };
+    let sizes = BLOCK_SIZES.map(|n| option(format!("{n} samples"), n.to_string())).into();
     vec![
-        switch("Enable system-wide convolution", s.enabled, true, |on| act(move |s| s.set_enabled(on))),
-        switch(
-            "Bypass (passthrough, no preamp; multichannel input is downmixed to stereo)",
-            s.bypass,
-            s.enabled,
-            |on| act(move |s| s.set_bypass(on)),
-        ),
-        Row::new(
-            "ab",
-            vec![
-                Line::One(body("A/B")),
-                Line::One(caption(
-                    "Hold to hear the original without the BRIR. The preamp stays on so the levels can be matched.",
-                )),
-            ],
-        )
-        .trail(vec![Elem::HoldButton {
-            title: if s.ab_held { "Original (dry)" } else { "Hold for A/B" },
-            held: s.ab_held,
-            enabled: s.running && !s.bypass,
-            action: Action::Hold(|pressed| act(move |s| s.set_ab_held(pressed.is_some()))),
-        }]),
-        Row::new(
-            "preamp",
-            vec![
-                Line::One(body("Preamp (adaptive)")),
-                Line::One(caption(format!(
-                    "Starts at 0 dB and drops only as far as needed to keep the output below 0 dBFS. It never rises on its \
-                     own; reset it after something loud.{reductions}"
-                ))),
-            ],
-        )
-        .trail(vec![
-            text(Font::BodyDigits, Ink::Primary, format!("{:.2} dB", s.preamp_db)),
-            button("Reset to 0 dB", s.preamp_db != 0.0, || act(AppState::reset_preamp)),
-        ]),
+        choose("Partition size (latency vs. CPU)", sizes, &s.block_size.to_string(), true, |v| {
+            if let Ok(n) = v.parse() {
+                act(move |s| s.set_block_size(n))
+            }
+        }),
+        switch("Drift compensation (tap or capture device)", s.drift_compensation, true, |on| {
+            act(move |s| s.set_drift_compensation(on))
+        }),
     ]
 }
 
 fn test(s: &AppState, local: &Local) -> Vec<Row> {
     let sounds = local.sounds.iter().map(|x| option(x, x)).collect();
-    let trail = if s.test_playing {
-        let speaker = s.test_speaker.map_or("Preparing…", |sp| sp.name());
-        vec![
-            text(Font::BodyDigits, Ink::Secondary, speaker),
-            button("Stop", true, || act(AppState::stop_surround_test)),
-        ]
-    } else {
-        vec![button("Play from each speaker", s.running && !s.bypass, || act(AppState::run_surround_test))]
-    };
     let sound = picker("Sound", sounds, &s.test_sound, true, |v| {
         let v = v.to_string();
         act(move |s| s.set_test_sound(v))
     });
     vec![
-        Row::new("sound", vec![sound]).fixed(220.0).trail(trail),
+        Row::new("sound", vec![sound]),
         note(
             "test note",
-            "Plays the sound from each virtual speaker in turn (front left, centre, front right, around the back, then the \
-             heights), through the BRIR and preamp. Other audio is muted while it plays.",
+            "Test Speakers plays this sound from each virtual speaker in turn (front left, centre, front right, around \
+             the back, then the heights), through the BRIR and preamp. Other audio is muted while it plays.",
         ),
     ]
 }
 
 fn output(s: &AppState) -> Vec<Row> {
-    let mut outputs = vec![option("System default output", SYSTEM_DEFAULT)];
-    outputs.extend(s.devices.iter().map(|d: &DeviceInfo| option(&d.name, &d.uid)));
     vec![
-        choose("Send convolved audio to", outputs, &s.output_uid, true, |uid| {
-            let uid = uid.to_string();
-            act(move |s| s.set_output(uid))
-        }),
+        choose("Send convolved audio to", output_options(s), &s.output_uid, true, set_output),
         note(
             "output note",
             "For GraphWorks EQ: leave GraphWorks EQ as the macOS output (or pick it here). This app feeds GraphWorks EQ, \
@@ -504,51 +482,11 @@ fn status(s: &AppState) -> Vec<Row> {
     if let Some(e) = &s.last_error {
         rows.push(Row::new("error", vec![Line::One(text(Font::Caption, Ink::Red, e).selectable())]));
     }
-    if s.running {
-        rows.push(Row::new(
-            "in",
-            vec![Line::One(Elem::Meters(MeterBars {
-                title: "In — click and hold a channel to hear only that channel",
-                labels: s.input_labels.clone(),
-                levels: m.inputs.clone(),
-                solo: s.solo_channel,
-                action: Action::Hold(|ch| act(move |s| s.set_solo(ch))),
-            }))],
-        ));
-        if !s.receiving_summary.is_empty() {
-            rows.push(note(
-                "receiving",
-                format!("{}  (channels above −70 dBFS in the last 20 s)", s.receiving_summary),
-            ));
-        }
-        rows.push(Row::new(
-            "out",
-            vec![Line::One(Elem::Meters(MeterBars {
-                title: "Out",
-                labels: vec!["L".into(), "R".into()],
-                levels: m.out.to_vec(),
-                solo: None,
-                action: Action::None,
-            }))],
-        ));
-        if let Some(hint) = &s.capture_hint {
-            rows.push(warning("hint", format!("⚠︎ {hint}")));
-        }
-        if m.non_finite_input > 0 {
-            rows.push(warning(
-                "nan",
-                format!(
-                    "⚠︎ {} input samples were NaN/infinite and were replaced with silence.",
-                    m.non_finite_input
-                ),
-            ));
-        }
-        if m.clips > 0 {
-            rows.push(
-                warning("clips", format!("⚠︎ {} samples over 0 dBFS (bypass / A/B passthrough)", m.clips))
-                    .trail(vec![button("Reset", true, || act(AppState::reset_clips)).small()]),
-            );
-        }
+    if s.running && !s.receiving_summary.is_empty() {
+        rows.push(note("receiving", format!("{}  (channels above −70 dBFS in the last 20 s)", s.receiving_summary)));
+    }
+    if !s.routing_info.is_empty() {
+        rows.push(Row::new("routing", vec![Line::One(caption(&s.routing_info).selectable())]));
     }
     if s.using_system_tap() {
         rows.push(note(
@@ -563,18 +501,9 @@ fn status(s: &AppState) -> Vec<Row> {
     rows
 }
 
-fn advanced(s: &AppState) -> Vec<Row> {
+fn tap(s: &AppState) -> Vec<Row> {
     let exclusions = "Also never tap (comma-separated bundle IDs / names)";
-    let sizes = BLOCK_SIZES.map(|n| option(format!("{n} samples"), n.to_string())).into();
     vec![
-        choose("Partition size (latency vs. CPU)", sizes, &s.block_size.to_string(), true, |v| {
-            if let Ok(n) = v.parse() {
-                act(move |s| s.set_block_size(n))
-            }
-        }),
-        switch("Drift compensation (tap or capture device)", s.drift_compensation, true, |on| {
-            act(move |s| s.set_drift_compensation(on))
-        }),
         Row::new(
             "exclusions",
             vec![Line::Entry(
@@ -590,6 +519,147 @@ fn advanced(s: &AppState) -> Vec<Row> {
             )],
         )
         .trail(vec![button("Apply", true, || act(AppState::apply_exclusion_changes))]),
-        switch("Launch at login", s.launch_at_login, true, |on| act(move |s| s.set_launch_at_login(on))),
     ]
+}
+
+fn general(s: &AppState) -> Vec<Row> {
+    vec![switch("Launch at login", s.launch_at_login, true, |on| act(move |s| s.set_launch_at_login(on)))]
+}
+
+// MARK: Window
+
+define_class!(
+    /// Makes the toolbar's items, one per pane, and shows the pane of the one that is clicked.
+    // SAFETY: NSObject has no subclassing requirements.
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "BRIRSettingsToolbar"]
+    struct Toolbar;
+
+    impl Toolbar {
+        #[unsafe(method(pick:))]
+        fn pick(&self, sender: &NSToolbarItem) {
+            if let Some(pane) = Pane::from_id(&sender.itemIdentifier().to_string()) {
+                super::open_settings(pane)
+            }
+        }
+    }
+
+    unsafe impl NSObjectProtocol for Toolbar {}
+    unsafe impl NSToolbarDelegate for Toolbar {
+        #[unsafe(method_id(toolbar:itemForItemIdentifier:willBeInsertedIntoToolbar:))]
+        fn item(&self, _: &NSToolbar, id: &NSString, _: bool) -> Option<Retained<NSToolbarItem>> {
+            Pane::from_id(&id.to_string()).map(|pane| self.item_for(pane, id))
+        }
+        #[unsafe(method_id(toolbarDefaultItemIdentifiers:))]
+        fn default_items(&self, _: &NSToolbar) -> Retained<NSArray<NSString>> {
+            identifiers()
+        }
+        #[unsafe(method_id(toolbarAllowedItemIdentifiers:))]
+        fn allowed_items(&self, _: &NSToolbar) -> Retained<NSArray<NSString>> {
+            identifiers()
+        }
+        #[unsafe(method_id(toolbarSelectableItemIdentifiers:))]
+        fn selectable_items(&self, _: &NSToolbar) -> Retained<NSArray<NSString>> {
+            identifiers()
+        }
+    }
+);
+impl Toolbar {
+    fn item_for(&self, pane: Pane, id: &NSString) -> Retained<NSToolbarItem> {
+        let (title, symbol, _) = pane.names();
+        let item = NSToolbarItem::initWithItemIdentifier(NSToolbarItem::alloc(mtm()), id);
+        item.setLabel(&ns(title));
+        item.setImage(NSImage::imageWithSystemSymbolName_accessibilityDescription(&ns(symbol), None).as_deref());
+        let target: &AnyObject = self;
+        // SAFETY: `pick:` takes the item, and the toolbar's delegate lives as long as its window.
+        unsafe {
+            item.setTarget(Some(target));
+            item.setAction(Some(sel!(pick:)));
+        }
+        item
+    }
+}
+fn identifiers() -> Retained<NSArray<NSString>> {
+    NSArray::from_retained_slice(&Pane::ALL.map(|p| ns(p.names().2)))
+}
+
+pub struct SettingsWindow {
+    pub window: Retained<NSWindow>,
+    toolbar: Retained<NSToolbar>,
+    _delegate: Retained<Toolbar>,
+    form: Form,
+    pane: Pane,
+    local: Local,
+}
+
+fn new_form() -> Form {
+    let resized = || {
+        if !super::with_settings(|w| w.form.layout()) {
+            super::changed()
+        }
+    };
+    Form::new(resized, |_| {})
+}
+
+impl SettingsWindow {
+    pub fn new(pane: Pane) -> SettingsWindow {
+        // A settings window can only be closed: there is nothing to gain from resizing or minimising it.
+        let style = NSWindowStyleMask::Titled | NSWindowStyleMask::Closable;
+        // SAFETY: the window's initialiser; it is kept by reference counting, not released on closing.
+        let window = unsafe {
+            let w = NSWindow::initWithContentRect_styleMask_backing_defer(
+                NSWindow::alloc(mtm()),
+                rect(0.0, 0.0, WIDTH, 400.0),
+                style,
+                NSBackingStoreType::Buffered,
+                false,
+            );
+            w.setReleasedWhenClosed(false);
+            w
+        };
+        window.setExcludedFromWindowsMenu(true);
+        window.center();
+        // SAFETY: NSObject's initialiser.
+        let delegate: Retained<Toolbar> = unsafe { msg_send![Toolbar::alloc(mtm()), init] };
+        let toolbar = NSToolbar::initWithIdentifier(NSToolbar::alloc(mtm()), &ns("settings"));
+        toolbar.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+        toolbar.setAllowsUserCustomization(false);
+        toolbar.setDisplayMode(NSToolbarDisplayMode::IconAndLabel);
+        window.setToolbarStyle(NSWindowToolbarStyle::Preference);
+        window.setToolbar(Some(&toolbar));
+        let local = Local {
+            positions_open: false,
+            sounds: surround_test::available_sounds(),
+            driver_bundled: virtual_device::is_bundled(),
+        };
+        let mut w = SettingsWindow { window, toolbar, _delegate: delegate, form: new_form(), pane, local };
+        w.show(pane);
+        w
+    }
+
+    /// Switch to a pane.
+    pub fn show(&mut self, pane: Pane) {
+        let (title, _, id) = pane.names();
+        self.pane = pane;
+        self.form = new_form();
+        let frame = self.window.contentView().map_or(NSRect::ZERO, |v| v.bounds());
+        self.window.setContentView(Some(&scroll_view(&self.form.doc, frame)));
+        self.window.setTitle(&ns(title));
+        self.toolbar.setSelectedItemIdentifier(Some(&ns(id)));
+        defaults::set_string(LAST_PANE, id);
+    }
+
+    pub fn update(&mut self, s: &AppState) {
+        self.form.update(&sections(s, &self.local, self.pane));
+        // As tall as the pane, up to what fits a small screen; the top edge stays where it is.
+        let height = self.form.doc.frame().size.height.clamp(120.0, 620.0);
+        let content = self.window.contentRectForFrameRect(self.window.frame());
+        if (content.size.height - height).abs() > 0.5 {
+            let mut frame = self.window.frameRectForContentRect(rect(0.0, 0.0, WIDTH, height));
+            let old = self.window.frame();
+            frame.origin = NSPoint::new(old.origin.x, old.origin.y + old.size.height - frame.size.height);
+            self.window.setFrame_display_animate(frame, true, self.window.isVisible());
+        }
+    }
 }

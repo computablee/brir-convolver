@@ -2,7 +2,7 @@
 
 use super::form::Line;
 use super::kit::*;
-use super::main_window::camera_picker;
+use super::settings::camera_picker;
 use crate::head_tracking::{CalibrationPhase, HeadTracking};
 use crate::state::act;
 use objc2::rc::Retained;
@@ -42,7 +42,7 @@ fn rows(h: &HeadTracking) -> Vec<SheetRow> {
     let busy = matches!(h.phase, Countdown | Capturing);
     let mut rows: Vec<SheetRow> = vec![(vec![text(Font::Title2, Ink::Primary, "Set straight ahead")], None)];
     if let Line::Split(label, menu) = camera_picker(h, !busy) {
-        rows.push((vec![label, menu.bordered()], None));
+        rows.push((vec![label, menu], None));
     }
     match h.phase {
         Ready => rows.push((
