@@ -30,16 +30,22 @@ output, so its audio can't loop back into the chain.
 4. At the bottom of the window, keep *Output* on *System default output* to follow whatever macOS is set to, or
    pick a device.
 
-The window shows what you use all the time: the switch, the BRIR, *Hold for A/B* and *Bypass* across the top; the
-[analysis](#brir-analysis) of the BRIR with the input and output levels and the preamp beside it; and the input and
-output devices, head tracking and the speaker test below. Everything that is set up once is in **Settings** (⌘,),
-in four panes: *Audio*, *Head Tracking*, *Advanced* and *Diagnostics*. Every button also has a command in the
-*File* or *Audio* menu.
+![The main window, convolving a true-stereo BRIR into GraphWorks EQ](Screenshots/main-window.png)
 
-The headphone icon in the menu bar has quick enable/bypass controls. Closing the window keeps the app
-running.
+The window shows what you use all the time:
+- **Across the top:** the *Convolution* switch, the loaded BRIR with *Choose…*, and *Hold for A/B* and *Bypass*
+  for hearing the audio without the BRIR.
+- **In the middle:** the [analysis](#brir-analysis) of the BRIR. Beside it are the input and output levels (hold
+  an input channel to hear only that channel) and the adaptive preamp, with *Reset* to bring it back to 0 dB.
+- **Below:** the *Input* and *Output* devices, *Head Tracking…* and *Test Speakers*.
 
-![Main window](Screenshots/main-window.png)
+Every button also has a command in the *File* or *Audio* menu. The headphone icon in the menu bar has quick
+enable/bypass controls. Closing the window keeps the app running.
+
+Everything that is set up once is in **Settings** (⌘,), in four panes: *Audio*, *Head Tracking*, *Advanced* and
+*Diagnostics*.
+
+![The Audio pane of Settings](Screenshots/settings.png)
 
 The line at the bottom of the window shows live performance figures, and *Details…* opens Settings → *Diagnostics*
 with the full breakdown:
@@ -181,15 +187,15 @@ muted while it plays, and the test never makes the adaptive preamp drop.
 ## BRIR analysis
 
 Most of the main window is the analysis of the loaded impulse response, in four charts: frequency response, reverb
-decay, spectrogram and impulse. For 7.1 BRIRs, a picker chooses the front, side or back speaker pair. Orange is the left speaker and blue the right. Solid lines are the
-same-side ear and dashed lines the opposite ear. Hover any chart for exact values, and click a legend
-entry to hide that path. The tiles across the top summarise reverb time (RT60), early decay time (EDT),
+decay, spectrogram and impulse. For surround BRIRs, a menu beside the chart tabs chooses the speaker pair. Orange is
+the left speaker and blue the right. Solid lines are the same-side ear and dashed lines the opposite ear. Hover any
+chart for exact values, and click a legend entry to hide that path. The charts follow the system's light or dark
+appearance. The tiles across the top summarise reverb time (RT60), early decay time (EDT),
 direct-to-reverberant ratio (DRR), clarity (C50) and the interaural level and time differences (ILD, ITD).
 
-**Frequency response:** the EQ the BRIR applies on each speaker-to-ear path, with ¹⁄₄₈ to ⅓-octave smoothing.
-An *Ear sum* mode shows the net colouration of centred content.
-
-![Frequency response](Screenshots/frequency-response.png)
+**Frequency response** (shown in the screenshot of the main window above): the EQ the BRIR applies on each
+speaker-to-ear path, with ¹⁄₄₈ to ⅓-octave smoothing. *Ear sum* shows the net colouration of centred content
+instead, and *Include preamp* shifts the curves by the preamp's current gain.
 
 **Reverb decay:** Schroeder energy-decay curves for each path over the 1 ms peak envelope, plus RT60 per
 octave band.
@@ -282,3 +288,6 @@ history and compares the two. Measured on an M4 Max with a true-stereo BRIR, par
 | Convolving, live meters in view | 35% | 14% | 45 MB | 27 MB |
 | Convolving, analysis window open too | 42% | 11% | 284 MB | 40 MB |
 | Convolution off, window open | 0.3% | 0.0% | 40 MB | 24 MB |
+
+These figures were measured when the analysis was a separate window; it is now part of the main window, so the
+"window open" rows no longer correspond exactly to the current app.
