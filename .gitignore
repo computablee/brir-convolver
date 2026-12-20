@@ -1,5 +1,6 @@
 # Build output (recreate with BRIRConvolver/build.sh)
 build/
+target/
 *.app
 *.iconset
 build.log

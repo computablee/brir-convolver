@@ -20,7 +20,7 @@ output, so its audio can't loop back into the chain.
 ## Setup
 
 1. Double-click `Build and Test.command`. It builds the app, runs the self-test and installs it to
-   `/Applications`. You need Xcode or the Command Line Tools (`xcode-select --install`).
+   `/Applications`. You need [Rust](https://rustup.rs) and the Command Line Tools (`xcode-select --install`).
 2. Open **BRIR Convolver**, drop a BRIR WAV onto the window (a 4-channel true-stereo, 14-channel HeSuVi or
    16-channel file exported from ASH Toolset), and turn on *Enable system-wide convolution*.
 3. The first time, macOS asks for **System Audio Recording** permission. Allow it. If you dismissed the
@@ -257,3 +257,20 @@ level difference, and the first reflections.
 ./build.sh --test                  # self-test with built-in synthetic BRIRs (stereo, 7.1, 7.1.4) + driver test
 ./build.sh --test path/to/brir.wav # or with your own
 ```
+
+The app and the driver are written in Rust (`src/` and `Driver/src/`), with AppKit for the interface.
+`Driver/DriverTest.c` stays in C on purpose: it loads the built driver the way Core Audio does.
+
+### Compared with the Swift version
+
+The app was originally written in Swift and SwiftUI. `bench/compare.sh path/to/brir.wav` builds that version from git
+history and compares the two. Measured on an M4 Max with a true-stereo BRIR, partition 512, 48 kHz and a
+12-channel input (CPU is % of one core; memory is the footprint Activity Monitor shows):
+
+| | Swift CPU | Rust CPU | Swift memory | Rust memory |
+|---|---|---|---|---|
+| Convolving, window closed | 35% | 2.2% | 46 MB | 24 MB |
+| Convolving, window open | 35% | 10% | 45 MB | 26 MB |
+| Convolving, live meters in view | 35% | 14% | 45 MB | 27 MB |
+| Convolving, analysis window open too | 42% | 11% | 284 MB | 40 MB |
+| Convolution off, window open | 0.3% | 0.0% | 40 MB | 24 MB |
