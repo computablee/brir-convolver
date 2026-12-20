@@ -22,19 +22,27 @@ output, so its audio can't loop back into the chain.
 1. Double-click `Build and Test.command`. It builds the app, runs the self-test and installs it to
    `/Applications`. You need [Rust](https://rustup.rs) and the Command Line Tools (`xcode-select --install`).
 2. Open **BRIR Convolver**, drop a BRIR WAV onto the window (a 4-channel true-stereo, 14-channel HeSuVi or
-   16-channel file exported from ASH Toolset), and turn on *Enable system-wide convolution*.
+   16-channel file exported from ASH Toolset), and turn on the *Convolution* switch at the top left.
 3. The first time, macOS asks for **System Audio Recording** permission. Allow it. If you dismissed the
    prompt, go to System Settings → Privacy & Security → Screen & System Audio Recording →
    *System Audio Recording Only* and enable BRIR Convolver. Each rebuild changes the ad-hoc signature,
    so you may need to allow it again after rebuilding.
-4. Under *Output*, keep *System default output* to follow whatever macOS is set to, or pick a device.
+4. At the bottom of the window, keep *Output* on *System default output* to follow whatever macOS is set to, or
+   pick a device.
+
+The window shows what you use all the time: the switch, the BRIR, *Hold for A/B* and *Bypass* across the top; the
+[analysis](#brir-analysis) of the BRIR with the input and output levels and the preamp beside it; and the input and
+output devices, head tracking and the speaker test below. Everything that is set up once is in **Settings** (⌘,),
+in four panes: *Audio*, *Head Tracking*, *Advanced* and *Diagnostics*. Every button also has a command in the
+*File* or *Audio* menu.
 
 The headphone icon in the menu bar has quick enable/bypass controls. Closing the window keeps the app
 running.
 
 ![Main window](Screenshots/main-window.png)
 
-The **Status** section shows live performance figures:
+The line at the bottom of the window shows live performance figures, and *Details…* opens Settings → *Diagnostics*
+with the full breakdown:
 - **Added delay** is the latency this app adds: Core Audio capture→output (measured from HAL timestamps)
   plus the convolver partition. The output device's own reported latency is shown separately, because
   it applies with or without this app.
@@ -62,7 +70,7 @@ order: the EQ corrects the headphone itself, so it should apply to whatever reac
 BRIR Convolver never taps GraphWorks EQ: any audio process whose bundle ID or executable path contains
 `graphworks` or `gweq` is excluded automatically, so GraphWorks EQ's own output doesn't loop back into
 the chain. Other EQ apps that work through their own virtual output device should chain the same way
-(only GraphWorks EQ has been tested): add their bundle IDs under *Advanced → Also never tap*.
+(only GraphWorks EQ has been tested): add their bundle IDs under Settings → *Advanced* → *Also never tap*.
 
 ## Surround
 
@@ -71,7 +79,7 @@ the chain. Other EQ apps that work through their own virtual output device shoul
 The app ships with **BRIR Convolver Surround**, a 12-channel (7.1.4) virtual audio device. Apps only send
 surround to a device that offers multichannel output; the stereo system tap only ever receives a stereo mix.
 
-1. Under *Input*, click **Install…**. macOS asks for your password once; the device is copied to
+1. In Settings → *Audio*, under *Surround device*, click **Install…**. macOS asks for your password once; the device is copied to
    `/Library/Audio/Plug-Ins/HAL` and Core Audio restarts (all audio drops out for a moment). You can also run
    `sudo Driver/install.sh` (and `sudo Driver/uninstall.sh`) after `./build.sh`.
 2. Load a surround BRIR (HeSuVi, 16-channel or a directional folder) and enable convolution.
@@ -126,9 +134,9 @@ L R C LFE Ls Rs Lrs Rrs (Ltf Rtf Ltr Rtr) is used, or you can pick an order by h
 ### Directional BRIR folders (heights / Dolby Atmos)
 
 Export ASH Toolset's *directional* BRIRs (a folder of stereo `BRIR_E<elevation>_A<azimuth>.wav` files), then drop
-the folder on the window or pick it with *Choose WAV or folder…*. Each virtual speaker uses the exported direction
+the folder on the window or pick it with *Choose…*. Each virtual speaker uses the exported direction
 nearest its position. The defaults are FL/FR ±30°, centre 0°, sides ±90°, backs ±135° and tops at 45° up, ±45° and
-±135°. Change any of them under *Speaker positions*. Heights are included when the folder has directions at least
+±135°. Change any of them in Settings → *Audio* → *Speaker positions*. Heights are included when the folder has directions at least
 20° up. Export at a spatial resolution that includes elevations around 45°.
 
 Dolby Atmos reaches the convolver as the 7.1.4 bed the playing app renders; individual objects aren't available
@@ -172,8 +180,8 @@ muted while it plays, and the test never makes the adaptive preamp drop.
 
 ## BRIR analysis
 
-Click **Analysis…** in the main window, or choose *BRIR Analysis…* from the menu-bar icon, to inspect
-the loaded impulse response. For 7.1 BRIRs, a picker chooses the front, side or back speaker pair. Orange is the left speaker and blue the right. Solid lines are the
+Most of the main window is the analysis of the loaded impulse response, in four charts: frequency response, reverb
+decay, spectrogram and impulse. For 7.1 BRIRs, a picker chooses the front, side or back speaker pair. Orange is the left speaker and blue the right. Solid lines are the
 same-side ear and dashed lines the opposite ear. Hover any chart for exact values, and click a legend
 entry to hide that path. The tiles across the top summarise reverb time (RT60), early decay time (EDT),
 direct-to-reverberant ratio (DRR), clarity (C50) and the interaural level and time differences (ILD, ITD).
@@ -239,7 +247,7 @@ level difference, and the first reflections.
 - **Wobbling pitch or silence with AirPods and Apple Music (stereo BRIR):** turn Music → Settings → Playback →
   Dolby Atmos **Off**. With AirPods, Atmos tracks play through head-tracked Spatial Audio. That path bypasses the
   system tap, so you hear silence, and each time it switches on or off the Bluetooth link briefly runs at 0.9–1.1×
-  speed, which drift compensation turns into pitch wobble. The app warns about the silent case in Status. With a
+  speed, which drift compensation turns into pitch wobble. The app warns about the silent case at the top of the window. With a
   surround BRIR and the surround device, use Dolby Atmos **Automatic** instead (see Surround).
 - **Collecting logs:** after reproducing a problem, run `bash collect-logs.sh 5`. It gathers the app's log
   (subsystem `com.phil.brirconvolver`), the driver's, Core Audio's, recent crash reports and the device list into
@@ -247,8 +255,8 @@ level difference, and the first reflections.
 - **No sound after a crash** while surround was active: the macOS output is still BRIR Convolver Surround. Relaunch
   the app (it restores the output), or pick your usual output in Sound settings.
 - **Clicks or dropouts:** raise the partition size, or try turning off *Drift compensation*.
-- **Using GraphWorks EQ (or another EQ app) and it isn't listed under "Not tapping":** add its bundle ID
-  under *Advanced → Also never tap*.
+- **Using GraphWorks EQ (or another EQ app) and it isn't listed under "Not tapping" in Settings → *Diagnostics*:** add its bundle ID
+  under Settings → *Advanced* → *Also never tap*.
 - Quitting the app removes the tap, and every other app is unmuted immediately.
 
 ## Rebuild / self-test only
