@@ -197,6 +197,11 @@ direct-to-reverberant ratio (DRR), clarity (C50) and the interaural level and ti
 speaker-to-ear path, with ¹⁄₄₈ to ⅓-octave smoothing. *Ear sum* shows the net colouration of centred content
 instead, and *Include preamp* shifts the curves by the preamp's current gain.
 
+*Live spectrum* shades the spectrum of what is playing right now over the chart: the output, in twelfth-octave
+bands, from −90 dBFS at the bottom of the chart to 0 dBFS at the top (its own scale, not the chart's dB axis). It
+shows the last 85 ms with no averaging or decay, so it moves with the music, and it runs only while convolution is
+on and the chart is in view.
+
 **Reverb decay:** Schroeder energy-decay curves for each path over the 1 ms peak envelope, plus RT60 per
 octave band.
 
