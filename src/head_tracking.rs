@@ -5,7 +5,7 @@ use crate::brir::{file_name, join, open_directional, DirectionalFolder, Directio
 use crate::camera::{self, uptime, Camera, HeadTracker};
 use crate::convolver::Convolver;
 use crate::defaults;
-use crate::head::{relative, DirectionIndex, DirectionRounding, HeadCalibration, HeadPose, RawPose};
+use crate::head::{relative, DirectionIndex, DirectionRounding, HeadCalibration, HeadPose, RawPose, Steady};
 use crate::log::{self, Channel};
 use crate::main_queue::{on_main, on_main_after};
 use crate::state::{act, every};
@@ -28,15 +28,16 @@ const ROUNDING: &str = "headTrackingRounding";
 
 /// Seconds without a face before the pose eases back to forward.
 const HOLD_WHEN_LOST: f64 = 2.0;
-/// Seconds without a frame before the camera counts as gone. It delivers 20 a second.
+/// Seconds without a frame before the camera counts as gone. It delivers 15 to 30 a second.
 const CAMERA_STALLED: f64 = 1.0;
-/// Smoothing time constants (s): following a face, and easing back after losing it.
-const FOLLOW_TAU: f64 = 0.08;
+/// Time constant (s) of easing back to the front after losing the face.
 const RETURN_TAU: f64 = 0.5;
 /// A speaker only moves to a new file when that file is this many degrees closer than the current one.
 const HYSTERESIS: f64 = 2.0;
 const COUNTDOWN_SECONDS: f64 = 3.0;
 const CAPTURE_SECONDS: f64 = 1.2;
+/// For moving to one side and then the other.
+const SLIDE_SECONDS: f64 = 7.0;
 /// Face readings needed for the forward capture (about a third of the capture window).
 const MINIMUM_SAMPLES: usize = 6;
 const RECENTER_WINDOW: f64 = 0.5;
@@ -47,6 +48,8 @@ pub enum CalibrationPhase {
     Ready,
     Countdown,
     Capturing,
+    /// Moving sideways without turning, to measure what that does to Vision's yaw.
+    Sliding,
     Failed,
     Done,
 }
@@ -85,6 +88,7 @@ pub struct HeadTracking {
     pub raw: Option<RawPose>,
     /// Smoothed, calibrated head pose used for the BRIRs.
     pub pose: HeadPose,
+    smooth: (Steady, Steady),
     /// Exported direction currently playing for each speaker.
     pub tracked_summary: String,
     pub message: Option<String>,
@@ -126,6 +130,7 @@ impl HeadTracking {
             face_visible: false,
             raw: None,
             pose: HeadPose::FORWARD,
+            smooth: Default::default(),
             tracked_summary: String::new(),
             message: None,
             reverse_yaw: defaults::bool(REVERSE_YAW).unwrap_or(false),
@@ -239,6 +244,7 @@ impl HeadTracking {
     /// Start again from facing forward, with the camera on or off as needed.
     fn face_forward(&mut self) {
         self.pose = HeadPose::FORWARD;
+        self.smooth = Default::default();
         self.update_camera();
         self.retarget();
     }
@@ -433,7 +439,7 @@ impl HeadTracking {
         self.recent.extend(r.map(|r| (now, r)));
         self.recent.retain(|(t, _)| now - t <= RECENTER_WINDOW);
         if self.calibration_visible {
-            if self.phase == CalibrationPhase::Capturing {
+            if matches!(self.phase, CalibrationPhase::Capturing | CalibrationPhase::Sliding) {
                 self.samples.extend(r);
             }
             return;
@@ -444,19 +450,19 @@ impl HeadTracking {
         let Some(cal) = &self.calibration else { return };
         let dt = (now - self.last_pose_time).clamp(0.0, 0.5);
         self.last_pose_time = now;
-        let (target, tau) = if let Some(r) = r {
+        let (yaw, pitch) = &mut self.smooth;
+        if let Some(r) = r {
             self.last_face_time = now;
-            (cal.pose(r, self.reverse_yaw, self.reverse_pitch), FOLLOW_TAU)
+            let target = cal.pose(r, self.reverse_yaw, self.reverse_pitch);
+            yaw.follow(target.yaw, dt);
+            pitch.follow(target.pitch, dt);
         } else if now - self.last_face_time > HOLD_WHEN_LOST {
-            (HeadPose::FORWARD, RETURN_TAU)
+            let left = (-dt / RETURN_TAU).exp();
+            (*yaw, *pitch) = (Steady::at(yaw.value * left), Steady::at(pitch.value * left));
         } else {
             return; // briefly lost: hold the last pose
-        };
-        let a = 1.0 - (-dt / tau).exp();
-        let next = HeadPose {
-            yaw: self.pose.yaw + (target.yaw - self.pose.yaw) * a,
-            pitch: self.pose.pitch + (target.pitch - self.pose.pitch) * a,
-        };
+        }
+        let next = HeadPose { yaw: yaw.value, pitch: pitch.value };
         if (next.yaw - self.pose.yaw).abs() > 0.05 || (next.pitch - self.pose.pitch).abs() > 0.05 {
             self.pose = next;
         }
@@ -501,38 +507,71 @@ impl HeadTracking {
             }
             CalibrationPhase::Capturing if now >= self.phase_deadline => self.finish_capture(),
             CalibrationPhase::Capturing => {}
+            CalibrationPhase::Sliding => {
+                self.countdown = (self.phase_deadline - now).ceil().max(0.0) as i64;
+                if now >= self.phase_deadline {
+                    self.finish_slide()
+                }
+            }
             _ => self.stop_timer(),
         }
     }
 
     fn finish_capture(&mut self) {
-        self.stop_timer();
         if self.samples.len() < MINIMUM_SAMPLES {
+            self.stop_timer();
             self.phase = CalibrationPhase::Failed;
             self.calibration_problem =
                 Some("The camera couldn't see your face. Make sure it can see you, then try again.".into());
             return play("Basso");
         }
-        self.set_forward(median(&self.samples));
+        // Until the next step measures it, or if that fails or is cancelled: what was measured for this camera before.
+        let known = self.calibration.as_ref().filter(|c| c.camera_id == self.camera_id).map(|c| c.degrees_per_width);
+        self.set_forward(median(&self.samples), known.unwrap_or(HeadCalibration::TYPICAL_DEGREES_PER_WIDTH));
         play("Tink");
-        self.phase = CalibrationPhase::Done;
+        self.phase = CalibrationPhase::Sliding;
+        self.countdown = SLIDE_SECONDS as i64;
+        self.phase_deadline = uptime() + SLIDE_SECONDS;
     }
 
-    fn set_forward(&mut self, forward: RawPose) {
-        let RawPose { yaw, pitch } = forward;
-        let (y, p) = (NSNumber::new_f64(yaw), NSNumber::new_f64(pitch));
-        let angles = defaults::json_object(&[("yaw", &y), ("pitch", &p)]);
-        let id = NSString::from_str(&self.camera_id);
-        defaults::set_json(CALIBRATION, &defaults::json_object(&[("cameraID", &id), ("forward", &angles)]));
+    fn finish_slide(&mut self) {
+        self.stop_timer();
+        self.phase = CalibrationPhase::Done;
+        let measured = HeadCalibration::measure_shift(&self.samples);
+        if let (Some(k), Some(c)) = (measured, &self.calibration) {
+            self.set_forward(c.forward, k);
+            return play("Tink");
+        }
+        self.calibration_problem = Some(
+            "Straight ahead is set, but the sideways movement couldn't be measured, so turns may read a little too large \
+             or too small. For better results try again: move further to each side, and keep your nose pointing the same way."
+                .into(),
+        );
+        play("Basso");
+    }
+
+    fn set_forward(&mut self, forward: RawPose, degrees_per_width: f64) {
+        let RawPose { yaw, pitch, x, y } = forward;
+        let number = NSNumber::new_f64;
+        let place = defaults::json_object(&[
+            ("yaw", &number(yaw)),
+            ("pitch", &number(pitch)),
+            ("x", &number(x)),
+            ("y", &number(y)),
+        ]);
+        let (id, k) = (NSString::from_str(&self.camera_id), number(degrees_per_width));
+        defaults::set_json(
+            CALIBRATION,
+            &defaults::json_object(&[("cameraID", &id), ("forward", &place), ("degreesPerWidth", &k)]),
+        );
         log::notice(
             Channel::System,
             &format!(
-                "head tracking forward set: HeadCalibration(cameraID: {:?}, forward: BRIRConvolver.RawPose(yaw: \
-                 {yaw:?}, pitch: {pitch:?}))",
-                self.camera_id
+                "head tracking forward set: yaw {yaw:.1}°, pitch {pitch:.1}°, face at {x:.2}, {y:.2}, \
+                 {degrees_per_width:.0}° per picture width"
             ),
         );
-        self.calibration = Some(HeadCalibration { camera_id: self.camera_id.clone(), forward });
+        self.calibration = Some(HeadCalibration { camera_id: self.camera_id.clone(), forward, degrees_per_width });
     }
 
     /// Make the direction the listener is looking right now (the last half second) straight ahead.
@@ -541,8 +580,9 @@ impl HeadTracking {
             self.message = Some("Can't recenter: the camera can't see your face right now.".into());
             return;
         }
+        let Some(k) = self.calibration.as_ref().map(|c| c.degrees_per_width) else { return };
         self.message = None;
-        self.set_forward(median(&self.recent.iter().map(|r| r.1).collect::<Vec<_>>()));
+        self.set_forward(median(&self.recent.iter().map(|r| r.1).collect::<Vec<_>>()), k);
         self.retarget();
     }
 
@@ -583,13 +623,20 @@ impl HeadTracking {
     }
 }
 
+/// None for a calibration from version 2.0 or earlier, which didn't note where the face was: it has to be made again.
 fn load_calibration() -> Option<HeadCalibration> {
     let d = defaults::json(CALIBRATION)?;
     let camera = d.objectForKey(&NSString::from_str("cameraID"))?;
     let forward = defaults::as_json(&*d.objectForKey(&NSString::from_str("forward"))?)?;
     Some(HeadCalibration {
         camera_id: camera.downcast_ref::<NSString>()?.to_string(),
-        forward: RawPose { yaw: defaults::json_f64(&forward, "yaw")?, pitch: defaults::json_f64(&forward, "pitch")? },
+        forward: RawPose {
+            yaw: defaults::json_f64(&forward, "yaw")?,
+            pitch: defaults::json_f64(&forward, "pitch")?,
+            x: defaults::json_f64(&forward, "x")?,
+            y: defaults::json_f64(&forward, "y")?,
+        },
+        degrees_per_width: defaults::json_f64(&d, "degreesPerWidth")?,
     })
 }
 
@@ -610,7 +657,7 @@ fn median(v: &[RawPose]) -> RawPose {
             (s[n / 2 - 1] + s[n / 2]) / 2.0
         }
     };
-    RawPose { yaw: m(|p| p.yaw), pitch: m(|p| p.pitch) }
+    RawPose { yaw: m(|p| p.yaw), pitch: m(|p| p.pitch), x: m(|p| p.x), y: m(|p| p.y) }
 }
 
 type EarPair = Arc<[Vec<f64>; 2]>;

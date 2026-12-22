@@ -1,4 +1,4 @@
-//! The sheet that sets straight ahead for head tracking: look forward, count down, capture.
+//! The sheet that sets up head tracking: look straight ahead while that is captured, then move sideways.
 
 use super::form::Line;
 use super::kit::*;
@@ -39,7 +39,7 @@ type SheetRow = (Vec<Elem>, Option<Elem>);
 
 fn rows(h: &HeadTracking) -> Vec<SheetRow> {
     use CalibrationPhase::*;
-    let busy = matches!(h.phase, Countdown | Capturing);
+    let busy = matches!(h.phase, Countdown | Capturing | Sliding);
     let mut rows: Vec<SheetRow> = vec![(vec![text(Font::Title2, Ink::Primary, "Set straight ahead")], None)];
     if let Line::Split(label, menu) = camera_picker(h, !busy) {
         rows.push((vec![label, menu], None));
@@ -48,7 +48,8 @@ fn rows(h: &HeadTracking) -> Vec<SheetRow> {
         Ready => rows.push((
             vec![body(
                 "Sit where you normally listen and look straight ahead, wherever the centre speaker should be. Press \
-                 Start, keep looking there through the 3-second countdown, and hold still until the chime.",
+                 Start, keep looking there through the 3-second countdown, and hold still until the chime. Then you'll \
+                 move your body to each side without turning your head, so that the app can tell moving from turning.",
             )],
             None,
         )),
@@ -57,10 +58,24 @@ fn rows(h: &HeadTracking) -> Vec<SheetRow> {
             let s = if h.phase == Countdown { h.countdown.to_string() } else { "Hold still…".into() };
             rows.push((vec![text(Font::Countdown, Ink::Primary, s)], None));
         }
+        Sliding => {
+            rows.push((
+                vec![body(
+                    "Now move your whole body slowly to the left, then to the right, about 15 cm each way. Keep your nose \
+                     pointing the same way as before; don't turn back towards the screen.",
+                )],
+                None,
+            ));
+            rows.push((vec![text(Font::Countdown, Ink::Primary, h.countdown.to_string())], None));
+        }
         Failed => {
             let problem = h.calibration_problem.as_deref().unwrap_or("That didn't work.");
             let s = format!("{problem} If this camera can't see you, pick another above.");
             rows.push((vec![text(Font::Body, Ink::Orange, s)], None));
+        }
+        Done if h.calibration_problem.is_some() => {
+            let problem = h.calibration_problem.clone().unwrap_or_default();
+            rows.push((vec![text(Font::Body, Ink::Orange, problem)], None))
         }
         Done => rows.push((
             vec![body(
@@ -83,10 +98,14 @@ fn rows(h: &HeadTracking) -> Vec<SheetRow> {
         Ready => Some(button("Start", true, start)),
         Failed => Some(button("Try again", true, start)),
         Done => Some(button("Done", true, || act(|s| s.head.finish_calibration()))),
-        Countdown | Capturing => None,
+        Countdown | Capturing | Sliding => None,
     };
     let cancel = button("Cancel", true, || act(|s| s.head.cancel_calibration())).key("\u{1b}");
-    rows.push((vec![cancel], next.map(|b| b.key("\r"))));
+    let mut left = vec![cancel];
+    if h.phase == Done && h.calibration_problem.is_some() {
+        left.push(button("Try again", true, start));
+    }
+    rows.push((left, next.map(|b| b.key("\r"))));
     rows
 }
 

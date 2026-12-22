@@ -15,31 +15,96 @@ impl HeadPose {
     pub const FORWARD: HeadPose = HeadPose { yaw: 0.0, pitch: 0.0 };
 }
 
-/// Angles exactly as Apple's Vision reports them for a face, converted to degrees (Vision's own signs and offsets).
+/// A face exactly as Apple's Vision reports it: angles in degrees (Vision's own signs and offsets), and where the
+/// middle of the face is in the picture, from its lower left corner. Both `x` and `y` are in widths of the picture, so
+/// that a step in either is the same distance.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct RawPose {
     pub yaw: f64,
     pub pitch: f64,
+    pub x: f64,
+    pub y: f64,
 }
 
 /// Where "straight ahead" is: Vision's reading while the listener faced forward. Head angles are Vision's change
 /// from it, with the signs turned into ASH's convention (Apple's headers: yaw is positive counterclockwise, which
 /// is taken to mean turning left; pitch is positive nodding down). Either sign can be reversed in the UI in case
 /// a camera reports the other way.
+///
+/// Vision sees how far a face is turned away from the camera, not from the room: a head that only moves to the side
+/// reads as turned. A real turn does both, since the head turns about the neck and the face swings out to the side, so
+/// without a correction every turn reads too large. macOS doesn't tell how wide a camera's view is, so the size of the
+/// effect is measured, by having the listener move sideways without turning.
 #[derive(Clone, PartialEq, Debug)]
 pub struct HeadCalibration {
     /// Camera the calibration was made with ("" = the default camera).
     pub camera_id: String,
     pub forward: RawPose,
+    /// How much further turned a face reads for each width of the picture that it moves sideways.
+    pub degrees_per_width: f64,
 }
 
 impl HeadCalibration {
+    /// For a camera that sees about 60° across, as laptop cameras do in this format.
+    pub const TYPICAL_DEGREES_PER_WIDTH: f64 = 50.0;
+
+    /// `degrees_per_width` from readings of a head that moved sideways without turning: the slope of the line through
+    /// them. None if it hardly moved, or if the readings don't fit any likely camera, as when it turned as well.
+    pub fn measure_shift(readings: &[RawPose]) -> Option<f64> {
+        let n = readings.len() as f64;
+        let mean = |f: fn(&RawPose) -> f64| readings.iter().map(f).sum::<f64>() / n;
+        let (mx, my) = (mean(|r| r.x), mean(|r| r.yaw));
+        let (mut xx, mut xy, mut yy) = (0.0, 0.0, 0.0);
+        for r in readings {
+            let (dx, dy) = (r.x - mx, r.yaw - my);
+            xx += dx * dx;
+            xy += dx * dy;
+            yy += dy * dy;
+        }
+        let (min, max) = readings.iter().fold((f64::MAX, f64::MIN), |(a, b), r| (a.min(r.x), b.max(r.x)));
+        let (slope, fit) = (xy / xx, xy * xy / (xx * yy));
+        (max - min >= 0.12 && fit >= 0.6 && (25.0..=110.0).contains(&slope)).then_some(slope)
+    }
+
     pub fn pose(&self, r: RawPose, reverse_yaw: bool, reverse_pitch: bool) -> HeadPose {
         let sign = |reverse| if reverse { 1.0 } else { -1.0 };
+        // What moving across the picture alone adds. These hold for mirrored pictures too, which mirror Vision's yaw.
+        let right = (r.x - self.forward.x) * self.degrees_per_width;
+        let up = (r.y - self.forward.y) * self.degrees_per_width;
         HeadPose {
-            yaw: (sign(reverse_yaw) * (r.yaw - self.forward.yaw)).clamp(-180.0, 180.0),
-            pitch: (sign(reverse_pitch) * (r.pitch - self.forward.pitch)).clamp(-90.0, 90.0),
+            yaw: (sign(reverse_yaw) * (r.yaw - self.forward.yaw - right)).clamp(-180.0, 180.0),
+            pitch: (sign(reverse_pitch) * (r.pitch - self.forward.pitch + up)).clamp(-90.0, 90.0),
         }
+    }
+}
+
+/// Smooths one angle: firmly while the head is still, where jitter would show, and hardly while it moves, where delay
+/// would. (This is the "1€ filter" of Casiez, Roussel and Vogel.) It doesn't predict: aiming ahead by enough to hide the
+/// camera's delay overshot by 4 to 14° in simulated turns, which sounds worse than trailing.
+#[derive(Clone, Copy, Default)]
+pub struct Steady {
+    pub value: f64,
+    /// Degrees per second, itself smoothed.
+    speed: f64,
+}
+
+impl Steady {
+    /// Cutoff (Hz) while still, what each degree per second adds to it, and the cutoff for the speed.
+    const STILL: f64 = 1.0;
+    const PER_SPEED: f64 = 0.1;
+    const SPEED: f64 = 2.0;
+
+    pub fn at(value: f64) -> Self {
+        Steady { value, speed: 0.0 }
+    }
+    /// Take in a reading made `dt` seconds after the last.
+    pub fn follow(&mut self, reading: f64, dt: f64) {
+        if dt <= 0.0 {
+            return;
+        }
+        let share = |cutoff: f64| 1.0 / (1.0 + 1.0 / (2.0 * PI * cutoff * dt));
+        self.speed += ((reading - self.value) / dt - self.speed) * share(Self::SPEED);
+        self.value += (reading - self.value) * share(Self::STILL + Self::PER_SPEED * self.speed.abs());
     }
 }
 
@@ -199,6 +264,67 @@ impl DirectionIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn calibration(degrees_per_width: f64) -> HeadCalibration {
+        // Straight ahead off centre, and not at zero.
+        let forward = RawPose { yaw: 3.0, pitch: 15.0, x: 0.4, y: 0.3 };
+        HeadCalibration { camera_id: String::new(), forward, degrees_per_width }
+    }
+    /// What a camera sees of a head that is moved sideways and turned (both in Vision's terms).
+    fn seen(moved: f64, turned: f64) -> RawPose {
+        let f = calibration(0.0).forward;
+        RawPose { yaw: f.yaw + turned + 50.0 * moved, x: f.x + moved, ..f }
+    }
+
+    #[test]
+    fn moving_without_turning_is_not_a_turn() {
+        let cal = calibration(50.0);
+        for moved in [-0.3, -0.1, 0.0, 0.2] {
+            assert!(cal.pose(seen(moved, 0.0), false, false).yaw.abs() < 1e-9);
+            assert!((cal.pose(seen(moved, 20.0), false, false).yaw + 20.0).abs() < 1e-9);
+        }
+        // Higher up in the picture reads as looking up, which Vision counts as negative.
+        let f = cal.forward;
+        let higher = RawPose { pitch: f.pitch - 5.0, y: f.y + 0.1, ..f };
+        assert!(cal.pose(higher, false, false).pitch.abs() < 1e-9);
+    }
+
+    #[test]
+    fn the_effect_of_moving_is_measured() {
+        let slide = |yaw_per_width: f64, range: f64| -> Vec<RawPose> {
+            // To one side and then the other, with a little jitter.
+            (0..180)
+                .map(|i| (range / 2.0 * (i as f64 / 180.0 * 2.0 * PI).sin(), if i % 2 == 0 { 0.7 } else { -0.7 }))
+                .map(|(moved, jitter)| RawPose { yaw: 3.0 + yaw_per_width * moved + jitter, ..seen(moved, 0.0) })
+                .collect()
+        };
+        let k = HeadCalibration::measure_shift(&slide(62.0, 0.3)).unwrap();
+        assert!((k - 62.0).abs() < 1.0, "{k}");
+        assert_eq!(HeadCalibration::measure_shift(&slide(62.0, 0.05)), None); // hardly moved
+        assert_eq!(HeadCalibration::measure_shift(&slide(5.0, 0.3)), None); // kept turning back to the camera
+        assert_eq!(HeadCalibration::measure_shift(&slide(-60.0, 0.3)), None);
+        assert_eq!(HeadCalibration::measure_shift(&[]), None);
+    }
+
+    #[test]
+    fn smoothing_keeps_up_without_overshoot() {
+        let mut s = Steady::at(0.0);
+        let mut worst: f64 = 0.0;
+        for i in 0..60 {
+            // 45° in half a second, then still.
+            let target = (i as f64 * 3.0).min(45.0);
+            s.follow(target, 1.0 / 30.0);
+            assert!(s.value <= target + 0.01, "{} at {target}", s.value);
+            worst = worst.max(target - s.value);
+            if i == 20 {
+                assert!(target - s.value < 2.0, "still {} behind", target - s.value);
+            }
+        }
+        assert!(worst < 9.0, "{worst}");
+        let settled = s.value;
+        s.follow(f64::MAX, 0.0); // no time has passed
+        assert_eq!(s.value, settled);
+    }
 
     #[test]
     fn survives_an_empty_index() {

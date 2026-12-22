@@ -197,12 +197,14 @@ fn head_tracking(h: &HeadTracking) -> Vec<Row> {
     });
     let mut first = Row::new("enabled", vec![toggle, Line::One(caption(explanation))]);
     if h.enabled {
-        first = first.trail(vec![if h.calibrated() {
-            button("Recenter", h.face_visible, || act(|s| s.head.recenter()))
-                .help("Make the direction you're looking right now straight ahead.")
+        let set_up = |title| button(title, true, || act(|s| s.head.begin_calibration()));
+        first = first.trail(if h.calibrated() {
+            let recenter = button("Recenter", h.face_visible, || act(|s| s.head.recenter()))
+                .help("Make the direction you're looking right now straight ahead.");
+            vec![set_up("Set up again…"), recenter]
         } else {
-            button("Set straight ahead…", true, || act(|s| s.head.begin_calibration()))
-        }]);
+            vec![set_up("Set straight ahead…")]
+        });
     }
     let mut rows = vec![first];
     if h.enabled {

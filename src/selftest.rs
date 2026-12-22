@@ -659,8 +659,8 @@ impl Tests {
         let near = |a: f64, b: f64| (a - b).abs() < 1e-9;
         // Vision's conventions (yaw positive counterclockwise = turning left, pitch positive = nodding down),
         // relative to a forward reading that isn't zero.
-        let raw = |yaw, pitch| RawPose { yaw, pitch };
-        let cal = HeadCalibration { camera_id: String::new(), forward: raw(2.0, -3.0) };
+        let raw = |yaw, pitch| RawPose { yaw, pitch, x: 0.5, y: 0.4 };
+        let cal = HeadCalibration { camera_id: String::new(), forward: raw(2.0, -3.0), degrees_per_width: 50.0 };
         let f = cal.pose(raw(2.0, -3.0), false, false);
         let left = cal.pose(raw(32.0, -3.0), false, false);
         let down = cal.pose(raw(2.0, 17.0), false, false);

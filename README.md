@@ -160,23 +160,33 @@ If access is later lost (for example after rebuilding the app, which changes its
 head tracking off at launch and tells you; it never prompts at launch.
 
 - **Tracking** uses Apple's frameworks only: AVFoundation captures from the camera you pick, and Vision's face
-  detection (`VNDetectFaceRectanglesRequest`, revision 3) reports the face's yaw and pitch about 20 times a second.
-  Head tilt (roll) is ignored. The app does no image processing of its own, and video is never stored.
+  detection (`VNDetectFaceRectanglesRequest`, revision 3) reports the face's yaw and pitch for every frame, 15 to 30 times a second.
+  Head tilt (roll) is ignored. The app does no image processing of its own, and video is never stored. The angles are
+  smoothed while your head is still, and hardly at all while it moves, where smoothing would be heard as delay.
 - **Straight ahead** is set the first time, and again whenever you pick another camera: look forward, wait through a
-  3-second countdown, and hold still until the chime. After that, press *Recenter* at any time to make wherever you're
-  looking straight ahead. Head angles are Vision's change from that reading. Apple documents pitch as positive when
+  3-second countdown, and hold still until the chime. Then move your whole body to the left and to the right without
+  turning your head, until the second chime. After that, press *Recenter* at any time to make wherever you're looking
+  straight ahead, or *Set up again…* to repeat both steps.
+- **Moving isn't turning.** Vision measures how far your face is turned away from the camera, so just moving sideways
+  reads as a turn, and a real turn reads too large, because your face swings out to the side as your neck turns. The
+  app notes where in the picture your face was when you looked straight ahead, and corrects for how far it has moved
+  since. How much a movement counts for depends on the camera's lens, which macOS doesn't tell; that is what the
+  second step measures. Center Stage is turned off for this app, because it moves the picture along with you.
+- **Angles** are Vision's change from straight ahead. Apple documents pitch as positive when
   nodding down and yaw as positive counterclockwise, which is taken to mean turning left. If your camera reports a
   direction backwards in the live readout, turn on *Reverse left/right* or *Reverse up/down*.
 - **Mapping:** each speaker's position is rotated opposite to your head (yaw, then pitch) and snapped to the nearest
   exported direction, with 2° of hysteresis so a head held on a boundary doesn't flip between files. With your head
   turned 90° left, the side-left speaker plays the A0° BRIR. The finer the folder's spatial resolution, the smoother
-  the movement. *Direction rounding* changes how the measured direction picks a file. *Round to nearest* is the
+  the movement: export at ASH Toolset's *High*, which has a direction every 5°. *Low* has gaps of 15° to the sides. *Direction rounding* changes how the measured direction picks a file. *Round to nearest* is the
   default. *Round towards front* takes the closest file that's no further from straight ahead on each axis: with files
   at A0° and A5°, 0–4.99° uses A0° and 5–9.99° uses A5°. *Round away from front* does the opposite. Both modes round
   azimuth and elevation, with the same 2° hysteresis.
 - **Switching** is click-free. The new BRIR is loaded off the audio thread (resampled if the folder's rate differs
   from the device's) and crossfaded over about 20 ms on the same input. After the fade the output is exactly the input
   convolved with the new BRIR. Recently used directions are cached.
+- **Delay:** the sound follows a turn after the camera's own delay (written to the log), the face detection (about
+  13 ms), and the audio's: a smaller partition size makes that shorter.
 - **Limits:** a webcam loses your face somewhere past about 60–75° of yaw. When it does, the last position is held for
   2 s and then eases back to the front. The surround test plays with the speakers facing forward.
 

@@ -12,7 +12,10 @@ use objc2::runtime::{AnyObject, Bool, ProtocolObject};
 use objc2::{define_class, msg_send, AnyThread, DefinedClass};
 use objc2_av_foundation::*;
 use objc2_core_media::CMSampleBuffer;
-use objc2_core_video::{kCVPixelBufferPixelFormatTypeKey, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange};
+use objc2_core_video::{
+    kCVPixelBufferPixelFormatTypeKey, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, CVPixelBufferGetHeight,
+    CVPixelBufferGetWidth,
+};
 use objc2_foundation::{NSArray, NSDictionary, NSNumber, NSObject, NSObjectProtocol, NSProcessInfo, NSString};
 use objc2_vision::*;
 use std::cell::Cell;
@@ -23,8 +26,9 @@ pub struct Camera {
     pub name: String,
 }
 
-/// Frames per second handed to Vision (the rest are dropped).
-const RATE: f64 = 20.0;
+/// How often the delay is logged, in frames, and after how many the first time.
+const REPORT_EVERY: u64 = 1800;
+const REPORT_FIRST: u64 = 90;
 
 pub fn uptime() -> f64 {
     NSProcessInfo::processInfo().systemUptime()
@@ -100,7 +104,7 @@ impl<T> Handoff<T> {
 
 pub struct FrameIvars {
     request: Retained<VNDetectFaceRectanglesRequest>,
-    last_frame: Cell<f64>,
+    frames: Cell<u64>,
 }
 
 define_class!(
@@ -115,15 +119,23 @@ define_class!(
     unsafe impl AVCaptureVideoDataOutputSampleBufferDelegate for FrameReceiver {
         #[unsafe(method(captureOutput:didOutputSampleBuffer:fromConnection:))]
         fn frame(&self, _: &AVCaptureOutput, buffer: &CMSampleBuffer, _: &AVCaptureConnection) {
-            let t = uptime();
-            if t - self.ivars().last_frame.get() < 0.9 / RATE {
-                return;
-            }
+            // Every frame is used: Vision takes about 13 ms, and each one skipped is delay. If it can't keep up, the
+            // capture output drops the late ones.
+            let received = uptime();
             // SAFETY: the buffer is valid for the duration of the callback.
             let Some(pixels) = (unsafe { buffer.image_buffer() }) else { return };
-            self.ivars().last_frame.set(t);
             let pose = autoreleasepool(|_| largest_face(&self.ivars().request, &pixels));
             on_main(move || crate::state::pose_received(pose));
+            let n = self.ivars().frames.get() + 1;
+            self.ivars().frames.set(n);
+            if n % REPORT_EVERY == REPORT_FIRST {
+                // SAFETY: plain getters. Frames are stamped on the same clock as `uptime`.
+                let taken = unsafe { buffer.presentation_time_stamp().seconds() };
+                let ms = |s: f64| s * 1e3;
+                let (camera, vision) = (ms(received - taken), ms(uptime() - received));
+                let line = format!("head tracking delay: camera {camera:.0} ms, face detection {vision:.0} ms");
+                log::notice(Channel::System, &line);
+            }
         }
     }
 );
@@ -146,7 +158,14 @@ fn largest_face(request: &VNDetectFaceRectanglesRequest, pixels: &objc2_core_vid
         };
         let face = request.results()?.to_vec().into_iter().max_by(|a, b| area(a).total_cmp(&area(b)))?;
         let degrees = |n: Retained<NSNumber>| n.as_f64().to_degrees();
-        Some(RawPose { yaw: degrees(face.yaw()?), pitch: degrees(face.pitch()?) })
+        let b = face.boundingBox(); // in fractions of the picture's width and height
+        let shape = CVPixelBufferGetHeight(pixels) as f64 / CVPixelBufferGetWidth(pixels).max(1) as f64;
+        Some(RawPose {
+            yaw: degrees(face.yaw()?),
+            pitch: degrees(face.pitch()?),
+            x: b.origin.x + b.size.width / 2.0,
+            y: (b.origin.y + b.size.height / 2.0) * shape,
+        })
     }
 }
 
@@ -183,6 +202,9 @@ impl HeadTracker {
                 .or_else(|| all.first().cloned())
                 .ok_or("No camera found.")?;
             let name = dev.localizedName();
+            // Center Stage moves the picture along with the face, which hides where the face is. (Only for this app.)
+            AVCaptureDevice::setCenterStageControlMode(AVCaptureCenterStageControlMode::App);
+            AVCaptureDevice::setCenterStageEnabled(false);
             let s = AVCaptureSession::new();
             s.beginConfiguration();
             for preset in [AVCaptureSessionPreset640x480, AVCaptureSessionPresetLow] {
@@ -206,7 +228,7 @@ impl HeadTracker {
             let receiver = self.receiver.get_or_insert_with(|| {
                 let request = VNDetectFaceRectanglesRequest::new();
                 request.setRevision(VNDetectFaceRectanglesRequestRevision3); // the first revision with pitch
-                let this = FrameReceiver::alloc().set_ivars(FrameIvars { request, last_frame: Cell::new(0.0) });
+                let this = FrameReceiver::alloc().set_ivars(FrameIvars { request, frames: Cell::new(0) });
                 msg_send![super(this), init]
             });
             out.setSampleBufferDelegate_queue(Some(ProtocolObject::from_ref(&**receiver)), Some(&self.queue));

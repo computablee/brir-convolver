@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Head tracking
+
+- **Turns no longer read too large.** The webcam sees how far your face is turned away from it, so moving sideways counted as a turn, and every real turn was exaggerated because your face swings out to the side. The app now corrects for where your face is in the picture.
+- **Setting straight ahead has a second step:** after the chime, move your body to each side without turning. This measures your camera, so nothing about it is assumed. You have to set straight ahead again after updating.
+- **Less delay:** every camera frame is used instead of about every other one, and the smoothing lets go while your head moves. Face detection uses about twice as much CPU as before while head tracking is on.
+- **Set up again…** in Settings repeats both steps. Center Stage is turned off for this app, because it hides where your face is.
+
 ## 2.0.0
 
 BRIR Convolver has been rewritten in Rust, with a new main window, webcam head tracking and a live spectrum. It uses far less CPU and no longer grows in memory the longer it runs.
