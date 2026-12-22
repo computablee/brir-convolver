@@ -1,13 +1,13 @@
 # Changelog
 
-## Unreleased
+## 2.0.1
 
-### Head tracking
+Head tracking is more accurate and follows you faster.
 
-- **Turns no longer read too large.** The webcam sees how far your face is turned away from it, so moving sideways counted as a turn, and every real turn was exaggerated because your face swings out to the side. The app now corrects for where your face is in the picture.
-- **Setting straight ahead has a second step:** after the chime, move your body to each side without turning. This measures your camera, so nothing about it is assumed. You have to set straight ahead again after updating.
-- **Less delay:** every camera frame is used instead of about every other one, and the smoothing lets go while your head moves. Face detection uses about twice as much CPU as before while head tracking is on.
-- **Set up again…** in Settings repeats both steps. Center Stage is turned off for this app, because it hides where your face is.
+- **Head turns no longer read too large.** The app now corrects for where your face is in the picture, so moving sideways isn't mistaken for turning.
+- **Setup has a second step:** move sideways without turning your head, so the app can measure your camera. After updating, you need to set straight ahead again. *Set up again…* in Settings repeats both steps at any time.
+- **Less delay:** every camera frame is used, and the smoothing lets go while your head moves. Face detection uses about twice as much CPU as before while head tracking is on.
+- Center Stage is turned off while the app uses the camera, because it hides where your face is.
 
 ## 2.0.0
 

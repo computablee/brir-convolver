@@ -623,7 +623,7 @@ impl HeadTracking {
     }
 }
 
-/// None for a calibration from version 2.0 or earlier, which didn't note where the face was: it has to be made again.
+/// None for a calibration from version 2.0.0, which didn't note where the face was: it has to be made again.
 fn load_calibration() -> Option<HeadCalibration> {
     let d = defaults::json(CALIBRATION)?;
     let camera = d.objectForKey(&NSString::from_str("cameraID"))?;
