@@ -2,6 +2,7 @@
 //! only changes what differs from the description it showed before.
 
 use crate::brir::Speaker;
+use crate::log::{self, Channel};
 use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Bool};
@@ -71,25 +72,56 @@ pub enum Font {
     CaptionDigits,
 }
 impl Font {
-    pub fn get(self) -> Retained<NSFont> {
+    pub fn get(self) -> Option<Retained<NSFont>> {
         // SAFETY: constants exported by AppKit.
         let (regular, semibold, light, medium) =
             unsafe { (NSFontWeightRegular, NSFontWeightSemibold, NSFontWeightLight, NSFontWeightMedium) };
-        let digits = NSFont::monospacedDigitSystemFontOfSize_weight;
-        match self {
-            Font::Title2 => NSFont::systemFontOfSize_weight(17.0, semibold),
-            Font::Title3 => NSFont::systemFontOfSize(15.0),
-            Font::Countdown => digits(40.0, light),
-            Font::Figure => digits(20.0, medium),
-            Font::Header => NSFont::systemFontOfSize_weight(13.0, semibold),
-            Font::Body => NSFont::systemFontOfSize(13.0),
-            Font::BodyDigits => digits(13.0, regular),
-            Font::Callout => NSFont::systemFontOfSize(12.0),
-            Font::CalloutDigits => digits(12.0, regular),
-            Font::Caption => NSFont::systemFontOfSize(10.0),
-            Font::CaptionDigits => digits(10.0, regular),
-        }
+        let (face, size, weight) = match self {
+            Font::Title2 => (Face::System, 17.0, semibold),
+            Font::Title3 => (Face::System, 15.0, regular),
+            Font::Countdown => (Face::Digits, 40.0, light),
+            Font::Figure => (Face::Digits, 20.0, medium),
+            Font::Header => (Face::System, 13.0, semibold),
+            Font::Body => (Face::System, 13.0, regular),
+            Font::BodyDigits => (Face::Digits, 13.0, regular),
+            Font::Callout => (Face::System, 12.0, regular),
+            Font::CalloutDigits => (Face::Digits, 12.0, regular),
+            Font::Caption => (Face::System, 10.0, regular),
+            Font::CaptionDigits => (Face::Digits, 10.0, regular),
+        };
+        system_font(face, size, weight)
     }
+}
+
+/// The variants of the system font.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Face {
+    System,
+    /// Digits of equal width.
+    Digits,
+    /// All characters of equal width.
+    Mono,
+}
+/// The system font, or a plainer variant when macOS has none to give.
+///
+/// Don't use NSFont's own constructors for this. AppKit declares that they always return a font, so the bindings panic
+/// when they don't, and a panic ends the app. Yet `monospacedSystemFontOfSize:weight:` has returned nil in the middle of
+/// drawing a meter, for reasons unknown (macOS 27.4 beta). Nothing is kept: the next drawing asks again.
+pub fn system_font(face: Face, size: f64, weight: NSFontWeight) -> Option<Retained<NSFont>> {
+    // SAFETY: the methods take two CGFloats and return an autoreleased font; Option allows for nil.
+    let ask = |face: Face| -> Option<Retained<NSFont>> {
+        unsafe {
+            match face {
+                Face::System => msg_send![NSFont::class(), systemFontOfSize: size, weight: weight],
+                Face::Digits => msg_send![NSFont::class(), monospacedDigitSystemFontOfSize: size, weight: weight],
+                Face::Mono => msg_send![NSFont::class(), monospacedSystemFontOfSize: size, weight: weight],
+            }
+        }
+    };
+    ask(face).or_else(|| {
+        log::error(Channel::System, &format!("macOS returned no {face:?} font of size {size}; using a plainer one"));
+        [Face::Digits, Face::System].into_iter().filter(|f| *f != face).find_map(ask)
+    })
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -357,9 +389,9 @@ define_class!(
             fill.setFill();
             NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(b, 6.0, 6.0).fill();
             // SAFETY: a constant exported by AppKit.
-            let font = NSFont::systemFontOfSize_weight(12.0, unsafe { NSFontWeightMedium });
+            let font = system_font(Face::System, 12.0, unsafe { NSFontWeightMedium });
             let ink = if face.held { NSColor::blackColor() } else { NSColor::labelColor() };
-            let s = styled(face.title, &font, &ink);
+            let s = styled(face.title, font.as_deref(), &ink);
             let size = s.size();
             s.drawAtPoint(NSPoint::new((b.size.width - size.width) / 2.0, (b.size.height - size.height) / 2.0));
         }
@@ -462,8 +494,8 @@ define_class!(
         #[unsafe(method(drawRect:))]
         fn draw(&self, _: NSRect) {
             // SAFETY: a constant exported by AppKit.
-            let font = NSFont::monospacedDigitSystemFontOfSize_weight(10.0, unsafe { NSFontWeightRegular });
-            let s = styled(&self.ivars().borrow(), &font, &NSColor::secondaryLabelColor());
+            let font = system_font(Face::Digits, 10.0, unsafe { NSFontWeightRegular });
+            let s = styled(&self.ivars().borrow(), font.as_deref(), &NSColor::secondaryLabelColor());
             s.drawAtPoint(NSPoint::new(self.bounds().size.width - s.size().width, 0.0));
         }
         #[unsafe(method_id(hitTest:))]
@@ -497,11 +529,11 @@ define_class!(
             let w = self.bounds().size.width;
             if dirty.origin.y < METER_TITLE {
                 // SAFETY: a constant exported by AppKit.
-                let font = NSFont::systemFontOfSize_weight(10.0, unsafe { NSFontWeightSemibold });
-                styled(m.title, &font, &NSColor::labelColor()).drawAtPoint(NSPoint::new(0.0, 0.0));
+                let font = system_font(Face::System, 10.0, unsafe { NSFontWeightSemibold });
+                styled(m.title, font.as_deref(), &NSColor::labelColor()).drawAtPoint(NSPoint::new(0.0, 0.0));
             }
             // SAFETY: a constant exported by AppKit.
-            let mono = NSFont::monospacedSystemFontOfSize_weight(10.0, unsafe { NSFontWeightRegular });
+            let mono = system_font(Face::Mono, 10.0, unsafe { NSFontWeightRegular });
             for (i, &db) in m.levels.iter().enumerate() {
                 let y = meter_row(i);
                 if y > dirty.origin.y + dirty.size.height || y + METER_ROW < dirty.origin.y {
@@ -513,7 +545,7 @@ define_class!(
                     NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(r, 4.0, 4.0).fill();
                 }
                 let ink = if lit(db) { NSColor::labelColor() } else { NSColor::secondaryLabelColor() };
-                styled(&m.label(i), &mono, &ink).drawAtPoint(NSPoint::new(4.0, y + 1.0));
+                styled(&m.label(i), mono.as_deref(), &ink).drawAtPoint(NSPoint::new(4.0, y + 1.0));
                 tint(0.0825).setFill();
                 let track = rect(42.0, y + 5.0, w - 94.0, 5.0);
                 NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(track, 2.5, 2.5).fill();
@@ -754,11 +786,17 @@ fn chevron(name: &str) -> Option<Retained<NSImage>> {
     Some(NSImage::imageWithSize_flipped_drawingHandler(NSSize::new(10.0, s.height), false, &draw))
 }
 
-pub fn styled(s: &str, font: &NSFont, color: &NSColor) -> Retained<NSAttributedString> {
+/// Text to draw. Without a font it's drawn in AppKit's default one.
+pub fn styled(s: &str, font: Option<&NSFont>, color: &NSColor) -> Retained<NSAttributedString> {
     // SAFETY: the attributes have the types AppKit documents for them.
     unsafe {
-        let keys = [NSFontAttributeName, NSForegroundColorAttributeName];
-        let attrs = NSDictionary::from_slices::<NSString>(&keys, &[font as &AnyObject, color as &AnyObject]);
+        let attrs = match font {
+            Some(font) => NSDictionary::from_slices::<NSString>(
+                &[NSFontAttributeName, NSForegroundColorAttributeName],
+                &[font as &AnyObject, color as &AnyObject],
+            ),
+            None => NSDictionary::from_slices::<NSString>(&[NSForegroundColorAttributeName], &[color as &AnyObject]),
+        };
         NSAttributedString::initWithString_attributes(NSAttributedString::alloc(), &ns(s), Some(&attrs))
     }
 }
@@ -812,7 +850,8 @@ impl Widget {
                 b.setBezelStyle(NSBezelStyle::Push);
                 if *small {
                     b.setControlSize(NSControlSize::Small);
-                    b.setFont(Some(&NSFont::systemFontOfSize(11.0)));
+                    // SAFETY: a constant exported by AppKit.
+                    b.setFont(system_font(Face::System, 11.0, unsafe { NSFontWeightRegular }).as_deref());
                 }
                 control(&b);
                 upcast(b)
@@ -821,7 +860,7 @@ impl Widget {
                 let b = NSButton::new(mtm);
                 b.setBordered(false);
                 b.setTitle(&ns(title));
-                b.setFont(Some(&Font::Body.get()));
+                b.setFont(Font::Body.get().as_deref());
                 b.setImagePosition(NSCellImagePosition::ImageLeading);
                 b.setAlignment(NSTextAlignment::Left);
                 b.setContentTintColor(Some(&NSColor::labelColor()));
@@ -926,7 +965,7 @@ impl Widget {
                 let f: &NSTextField = self.cast();
                 let before = old.and_then(|o| if let Elem::Text(t) = o { Some(t) } else { None });
                 if before.is_none_or(|b| (b.font, b.ink, b.selectable) != (t.font, t.ink, t.selectable)) {
-                    f.setFont(Some(&t.font.get()));
+                    f.setFont(t.font.get().as_deref());
                     f.setTextColor(Some(&t.ink.get()));
                     f.setSelectable(t.selectable);
                     f.setMaximumNumberOfLines(t.max_lines as isize);
@@ -1053,9 +1092,10 @@ impl Widget {
                 let mut s = self.cast::<NSTextField>().cell().map_or(NSSize::ZERO, |c| c.cellSizeForBounds(bounds));
                 if t.max_lines > 0 {
                     // The cell measures all the lines, not only the ones it will show.
-                    let one = t.font.get();
-                    let line = (one.ascender() - one.descender() + one.leading()).ceil();
-                    s.height = s.height.min(t.max_lines as f64 * line);
+                    if let Some(one) = t.font.get() {
+                        let line = (one.ascender() - one.descender() + one.leading()).ceil();
+                        s.height = s.height.min(t.max_lines as f64 * line);
+                    }
                 }
                 NSSize::new((s.width - 2.0 * LABEL_INSET).ceil().min(width), s.height.ceil())
             }
@@ -1129,5 +1169,57 @@ pub fn fill_menu(p: &NSPopUpButton, options: &Options) {
         let item = NSMenuItem::new(mtm());
         item.setTitle(&ns(title));
         menu.addItem(&item);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use objc2::runtime::{AnyClass, Imp, Sel};
+
+    extern "C-unwind" fn no_font(_: &AnyClass, _: Sel, _: f64, _: f64) -> *mut NSFont {
+        std::ptr::null_mut()
+    }
+    /// Run `f` while these class methods of NSFont return nil. Only this module's test looks fonts up.
+    fn without(methods: &[Sel], f: impl FnOnce()) {
+        // SAFETY: the replacement has the signature of the methods it stands in for, which are put back afterwards.
+        unsafe {
+            let none = std::mem::transmute::<extern "C-unwind" fn(&'static AnyClass, Sel, f64, f64) -> *mut NSFont, Imp>(no_font);
+            let methods: Vec<_> = methods.iter().map(|s| NSFont::class().class_method(*s).unwrap()).collect();
+            let real: Vec<_> = methods.iter().map(|m| m.set_implementation(none)).collect();
+            f();
+            for (method, real) in methods.iter().zip(real) {
+                method.set_implementation(real);
+            }
+        }
+    }
+
+    /// macOS returned no monospaced font while a meter was being drawn, and that ended the app.
+    #[test]
+    fn text_can_be_drawn_when_macos_returns_no_font() {
+        let system = sel!(systemFontOfSize:weight:);
+        let digits = sel!(monospacedDigitSystemFontOfSize:weight:);
+        let mono = sel!(monospacedSystemFontOfSize:weight:);
+        // SAFETY: a constant exported by AppKit.
+        let get = |face| system_font(face, 10.0, unsafe { NSFontWeightRegular });
+        let draws = |face| styled("FL", get(face).as_deref(), &NSColor::blackColor()).size().width > 0.0;
+
+        let [plain, even, fixed] = [Face::System, Face::Digits, Face::Mono].map(|f| get(f).unwrap());
+        assert!(fixed.isFixedPitch());
+        assert!(plain.isEqual(Some(&NSFont::systemFontOfSize(10.0))), "regular weight is the plain system font");
+
+        without(&[mono], || {
+            assert!(get(Face::Mono).unwrap().isEqual(Some(&even)));
+            assert!(draws(Face::Mono));
+        });
+        without(&[mono, digits], || assert!(get(Face::Mono).unwrap().isEqual(Some(&plain))));
+        without(&[mono, digits, system], || {
+            for face in [Face::System, Face::Digits, Face::Mono] {
+                assert!(get(face).is_none());
+                assert!(draws(face));
+            }
+            assert!(Font::Body.get().is_none());
+        });
+        assert!(get(Face::Mono).unwrap().isFixedPitch(), "asks again next time");
     }
 }

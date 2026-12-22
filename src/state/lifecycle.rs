@@ -17,10 +17,12 @@ impl AppState {
         let when = if delay > 0.25 { format!(" (in {delay:.0} s)") } else { String::new() };
         log::notice(Channel::Pipeline, &format!("restart requested: {reason}{when}"));
         self.restart_request += 1;
+        self.restart_pending = true;
         let request = self.restart_request;
         on_main_after(delay, move || {
             act(move |s| {
                 if request == s.restart_request {
+                    s.restart_pending = false;
                     s.start()
                 }
             })
@@ -30,9 +32,10 @@ impl AppState {
     /// Rebuild after the watchdog finds the capture path broken, waiting longer each time it keeps happening
     /// (0.25 s, then 2, 5 and 15 s within a minute) so a persistent problem doesn't become a rebuild loop.
     pub(super) fn watchdog_restart(&mut self, reason: &str) {
-        // The checks go on every 2 s while a restart is waiting. A new request replaces the one before, so asking again
-        // each time would put a wait of more than 2 s off for ever.
-        if self.watchdog_request == Some(self.restart_request) {
+        // The checks go on every 2 s while a restart is waiting, and a new request replaces the one before. Asking again
+        // each time would put a wait of more than 2 s off for ever, and would make a setting that was just changed wait
+        // as long as the watchdog does.
+        if self.restart_pending {
             return;
         }
         let times = note_time(&mut self.watchdog_restarts, 60);
@@ -46,6 +49,7 @@ impl AppState {
         // Another reason to restart may have come up since; that one stands.
         if self.watchdog_request.take().is_some_and(|r| r == self.restart_request) {
             self.restart_request += 1;
+            self.restart_pending = false;
             self.last_error = None;
             log::notice(Channel::Health, "audio came back by itself; not rebuilding the capture path");
         }

@@ -223,6 +223,8 @@ pub struct AppState {
     _system_listeners: Vec<Listener>,
     /// Counts restart requests; only the latest one is carried out.
     restart_request: usize,
+    /// Whether that restart is still to come.
+    restart_pending: bool,
     /// Bumped by every stop (and so every start): a capture path still being prepared for an older one is discarded.
     start_generation: usize,
     /// Consecutive failed starts, for retry back-off (reset on success).
@@ -334,6 +336,7 @@ impl AppState {
             rate_listener: None,
             _system_listeners: vec![],
             restart_request: 0,
+            restart_pending: false,
             start_generation: 0,
             failed_starts: 0,
             watchdog_restarts: vec![],

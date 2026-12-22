@@ -211,7 +211,7 @@ impl Scene {
             let room = tile_width - 20.0;
             fill(&hex(SURFACE2), rect(x, PAD, tile_width, TILE), 10.0);
             draw_truncated(&weighted(title, 11.0, medium, TEXT2), x + 10.0, PAD + 8.0, room);
-            let value = super::kit::styled(value, &rounded_digits(22.0), &hex(TEXT));
+            let value = super::kit::styled(value, rounded_digits(22.0).as_deref(), &hex(TEXT));
             draw(&value, x + 10.0, PAD + 24.0, Anchor::TopLeading);
             let unit_x = x + 10.0 + value.size().width.ceil() + 3.0;
             draw(&label(unit, 11.0, TEXT2), unit_x, PAD + 32.5, Anchor::TopLeading);

@@ -1,6 +1,6 @@
 //! Drawing helpers for the analysis charts: theme, axes, labels and tooltips.
 
-use super::kit::{dynamic, rect, styled, tint};
+use super::kit::{dynamic, rect, styled, system_font, tint, Face};
 use crate::analysis::{EAR_NAMES, PATH_NAMES, SHORT_NAMES};
 use objc2::rc::Retained;
 use objc2_app_kit::*;
@@ -122,15 +122,16 @@ pub enum Anchor {
 
 /// Text for drawing: system font at a size, optionally with digits of equal width.
 pub fn label(s: &str, size: f64, color: u32) -> Retained<NSAttributedString> {
-    styled(s, &NSFont::systemFontOfSize(size), &hex(color))
+    // SAFETY: a constant exported by AppKit.
+    weighted(s, size, unsafe { NSFontWeightRegular }, color)
 }
 pub fn digits(s: &str, size: f64, color: u32) -> Retained<NSAttributedString> {
     // SAFETY: a constant exported by AppKit.
-    let font = unsafe { NSFont::monospacedDigitSystemFontOfSize_weight(size, NSFontWeightRegular) };
-    styled(s, &font, &hex(color))
+    let font = system_font(Face::Digits, size, unsafe { NSFontWeightRegular });
+    styled(s, font.as_deref(), &hex(color))
 }
 pub fn weighted(s: &str, size: f64, weight: NSFontWeight, color: u32) -> Retained<NSAttributedString> {
-    styled(s, &NSFont::systemFontOfSize_weight(size, weight), &hex(color))
+    styled(s, system_font(Face::System, size, weight).as_deref(), &hex(color))
 }
 pub fn draw(s: &NSAttributedString, x: f64, y: f64, anchor: Anchor) {
     let NSSize { width, height } = s.size();
@@ -277,13 +278,10 @@ pub fn draw_tooltip(at: NSPoint, bounds: NSRect, title: &str, rows: &[(Option<us
 }
 
 /// System font with rounded letterforms and digits of equal width.
-pub fn rounded_digits(size: f64) -> Retained<NSFont> {
+pub fn rounded_digits(size: f64) -> Option<Retained<NSFont>> {
     // SAFETY: constants exported by AppKit.
-    unsafe {
-        let font = NSFont::monospacedDigitSystemFontOfSize_weight(size, NSFontWeightMedium);
-        font.fontDescriptor()
-            .fontDescriptorWithDesign(NSFontDescriptorSystemDesignRounded)
-            .and_then(|d| NSFont::fontWithDescriptor_size(&d, size))
-            .unwrap_or(font)
-    }
+    let (weight, rounded) = unsafe { (NSFontWeightMedium, NSFontDescriptorSystemDesignRounded) };
+    let font = system_font(Face::Digits, size, weight)?;
+    let round = font.fontDescriptor().fontDescriptorWithDesign(rounded);
+    round.and_then(|d| NSFont::fontWithDescriptor_size(&d, size)).or(Some(font))
 }
