@@ -182,6 +182,22 @@ fn new_window(title: &str, size: NSSize, min: NSSize, autosave: &str, style: NSW
     w
 }
 
+/// The app is in the Dock and the ⌘Tab switcher only while it has a window, minimized or not. Without one it carries on
+/// behind its menu-bar icon.
+fn update_dock() {
+    with_ui(|ui| {
+        let app = NSApplication::sharedApplication(mtm());
+        let policy = if ui.main.is_some() || ui.settings.is_some() {
+            NSApplicationActivationPolicy::Regular
+        } else {
+            NSApplicationActivationPolicy::Accessory
+        };
+        if app.activationPolicy() != policy {
+            app.setActivationPolicy(policy);
+        }
+    });
+}
+
 pub fn open_main() {
     let mut window = None;
     with_ui(|ui| {
@@ -196,6 +212,7 @@ pub fn open_main() {
         window = ui.main.as_ref().map(|m| m.window.clone());
     });
     act(|s| s.want_analysis(true));
+    update_dock(); // before the window shows, or it can end up behind other apps' windows
     if let Some(w) = window {
         w.makeKeyAndOrderFront(None);
     }
@@ -217,6 +234,7 @@ pub fn open_settings(pane: Pane) {
     });
     act(AppState::refresh_launch_at_login);
     state::with(|s| with_settings(|w| w.update(s)));
+    update_dock();
     if let Some(w) = window {
         w.makeKeyAndOrderFront(None);
     }
@@ -238,6 +256,7 @@ fn window_closed(w: &NSWindow) {
             later_drop(settings);
         }
     });
+    on_main(update_dock); // once the window is gone, unless another has opened by then
 }
 /// Drop once AppKit has finished closing the window.
 fn later_drop<T: 'static>(x: T) {

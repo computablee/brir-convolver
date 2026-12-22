@@ -42,7 +42,8 @@ The window shows what you use all the time:
 - **Below:** the *Input* and *Output* devices, *Head Tracking…* and *Test Speakers*.
 
 Every button also has a command in the *File* or *Audio* menu. The headphone icon in the menu bar has quick
-enable/bypass controls. Closing the window keeps the app running.
+enable/bypass controls. Closing the window takes the app out of the Dock, but it keeps running behind that icon:
+*Open BRIR Convolver* there brings the window back, and *Quit* ends the app.
 
 Everything that is set up once is in **Settings** (⌘,), in four panes: *Audio*, *Head Tracking*, *Advanced* and
 *Diagnostics*.
