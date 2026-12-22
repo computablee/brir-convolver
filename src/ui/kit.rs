@@ -686,7 +686,10 @@ impl MeterView {
     }
     fn update(&self, m: &MeterBars) {
         self.ivars().action.set(m.action);
-        let old = self.ivars().data.replace(Some(m.clone()));
+        // Busy only if AppKit called back while the meter is drawn; the next levels are a fraction of a second away.
+        let Ok(mut data) = self.ivars().data.try_borrow_mut() else { return };
+        let old = data.replace(m.clone());
+        drop(data);
         let w = self.bounds().size.width;
         let same_rows = old.as_ref().is_some_and(|o| o.levels.len() == m.levels.len() && o.labels == m.labels);
         match old {
@@ -718,7 +721,7 @@ impl MeterView {
     fn show_levels(&self) {
         let data = self.ivars().data.borrow();
         let Some(m) = data.as_ref() else { return };
-        let mut meters = self.ivars().meters.borrow_mut();
+        let Ok(mut meters) = self.ivars().meters.try_borrow_mut() else { return };
         while meters.len() > m.levels.len() {
             if let Some((fill, value)) = meters.pop() {
                 fill.removeFromSuperview();
@@ -741,7 +744,9 @@ impl MeterView {
         let w = self.bounds().size.width;
         for (i, (fill, value)) in meters.iter().enumerate() {
             let (db, y) = (m.levels[i], meter_row(i));
-            let lit_width = snap(((db + 60.0) / 60.0).clamp(0.0, 1.0) * (w - 94.0));
+            // `clamp` lets NaN through, and Core Animation ends the app over a frame that isn't a number.
+            let level = if db.is_nan() { 0.0 } else { ((db + 60.0) / 60.0).clamp(0.0, 1.0) };
+            let lit_width = snap(level * (w - 94.0));
             place(fill, rect(42.0, y + 5.0, lit_width, 5.0));
             if meter_color(fill.ivars().replace(db)) != meter_color(db) {
                 fill.setNeedsDisplay(true);

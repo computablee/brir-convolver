@@ -95,7 +95,8 @@ pub fn load_mono(path: &Path, rate: f64) -> Result<Vec<f64>, String> {
         file.readIntoBuffer_error(&buf).map_err(describe)?;
         let (n, channels) = (buf.frameLength() as usize, fmt.channelCount() as usize);
         let data = buf.floatChannelData();
-        if n == 0 || data.is_null() {
+        // (A rate of 0 would make the resampled sound infinitely long.)
+        if n == 0 || data.is_null() || fmt.sampleRate() < 1.0 {
             return Err(format!("{name} is empty."));
         }
         let mut mono = vec![0.0; n];

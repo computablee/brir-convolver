@@ -18,7 +18,7 @@ use dashboard::Dashboard;
 use kit::{mtm, ns, rect, Action, Target};
 use objc2::rc::Retained;
 use objc2::runtime::{ProtocolObject, Sel};
-use objc2::{define_class, msg_send, sel, MainThreadOnly};
+use objc2::{define_class, msg_send, sel, ClassType, MainThreadOnly};
 use objc2_app_kit::*;
 use objc2_foundation::*;
 use objc2_uniform_type_identifiers::{UTTypeAudio, UTTypeFolder, UTTypeWAV};
@@ -253,7 +253,14 @@ fn choose_brir() {
     let mut window = None;
     with_ui(|ui| window = ui.main.as_ref().map(|m| m.window.clone()));
     let Some(window) = window else { return };
-    let panel = NSOpenPanel::openPanel(mtm());
+    // Not `NSOpenPanel::openPanel`, which panics on nil: the panel comes from another process, which may not answer.
+    // SAFETY: the method takes no arguments and returns an autoreleased panel; Option allows for nil.
+    let panel: Option<Retained<NSOpenPanel>> = unsafe { msg_send![NSOpenPanel::class(), openPanel] };
+    let Some(panel) = panel else {
+        return act(|s| {
+            s.last_error = Some("macOS couldn't open the file chooser. Drop the BRIR on this window instead.".into())
+        });
+    };
     panel.setCanChooseDirectories(true);
     panel.setCanChooseFiles(true);
     panel.setAllowsMultipleSelection(false);
@@ -484,6 +491,7 @@ define_class!(
 pub fn run() {
     let mtm = mtm();
     let app = NSApplication::sharedApplication(mtm);
+    state::put_output_back_on_failure();
     app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
     // SAFETY: NSObject's initialiser.
     let delegate: Retained<Delegate> = unsafe { msg_send![Delegate::alloc(mtm), init] };

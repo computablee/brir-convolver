@@ -113,7 +113,8 @@ pub fn get_u32(obj: ObjectId, selector: u32, scope: u32) -> Option<u32> {
     get(obj, selector, scope, 0u32)
 }
 
-/// Read a variable-size property as raw, 8-byte-aligned storage. Returns it with its size in bytes.
+/// Read a variable-size property as raw, 8-byte-aligned storage. Returns it with its size in bytes, which is never more
+/// than the storage holds: the figure comes from the device's driver, which can be anybody's.
 fn get_raw(obj: ObjectId, selector: u32, scope: u32) -> Option<(Vec<u64>, usize)> {
     let mut addr = address(selector, scope);
     let mut size = 0u32;
@@ -133,7 +134,8 @@ fn get_raw(obj: ObjectId, selector: u32, scope: u32) -> Option<(Vec<u64>, usize)
             NonNull::from(&mut size),
             NonNull::new_unchecked(buf.as_mut_ptr()).cast(),
         );
-        (st == 0).then_some((buf, size as usize))
+        let size = (size as usize).min(size_of_val(&buf[..]));
+        (st == 0).then_some((buf, size))
     }
 }
 
@@ -309,7 +311,7 @@ fn layout_labels(buf: &[u64], size: usize, expand: bool) -> Option<Vec<u32>> {
         if AudioFormatGetProperty(prop, 4, spec_ptr, &mut size, out.as_mut_ptr().cast()) != 0 {
             return None;
         }
-        layout_labels(&out, size as usize, false)
+        layout_labels(&out, (size as usize).min(size_of_val(&out[..])), false)
     }
 }
 

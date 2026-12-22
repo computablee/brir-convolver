@@ -127,9 +127,9 @@ impl DirectionIndex {
         best
     }
 
-    /// Nothing is nearest to an angle that isn't a number. Staying put beats closing the app.
+    /// Nothing is nearest to an angle that isn't a number, or among no directions. Staying put beats closing the app.
     fn stay(&self, current: Option<Direction>) -> Direction {
-        current.unwrap_or(self.dirs[0].0)
+        current.or(self.dirs.first().map(|d| d.0)).unwrap_or(Direction::new(0, 0))
     }
 
     /// The exported direction nearest to (elevation, azimuth). Keeps `current` unless the nearest one is closer by
@@ -160,7 +160,7 @@ impl DirectionIndex {
         current: Option<Direction>,
         hysteresis: f64,
     ) -> Direction {
-        if !e.is_finite() || !a.is_finite() {
+        if !e.is_finite() || !a.is_finite() || self.dirs.is_empty() {
             return self.stay(current);
         }
         if mode == DirectionRounding::Nearest {
@@ -199,6 +199,16 @@ impl DirectionIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn survives_an_empty_index() {
+        let index = DirectionIndex::new([]);
+        let here = Direction::new(0, 30);
+        for mode in DirectionRounding::ALL {
+            assert_eq!(index.choose(0.0, 0.0, mode, Some(here), 2.0), here);
+            assert_eq!(index.choose(f64::NAN, 0.0, mode, None, 2.0), Direction::new(0, 0));
+        }
+    }
 
     #[test]
     fn angles_that_are_not_numbers_change_nothing() {

@@ -345,7 +345,9 @@ impl HeadTracking {
             let (source, conv, cache) = (t.source, at.conv.clone(), self.cache.clone());
             self.loader.exec_async(move || {
                 let length = conv.partitions * conv.block_size;
-                let ir = cache.lock().unwrap().ir(target, &path, conv.sample_rate, length);
+                let mut cache = cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                let ir = cache.ir(target, &path, conv.sample_rate, length);
+                drop(cache);
                 let result = ir.map(|ir| conv.swap_ir(source, &ir[0], &ir[1]));
                 on_main(move || act(move |s| s.head.loaded(&conv, i, target, &path, result)));
             });
@@ -636,18 +638,16 @@ impl IrCache {
         if let Some(hit) = self.get(d) {
             return Ok(hit);
         }
-        let wav = open_directional(path)?;
-        let ch = if wav.sample_rate != rate {
-            resample_all(&[&wav.channels[0], &wav.channels[1]], wav.sample_rate, rate)
-        } else {
-            wav.channels
-        };
-        let mut ch = ch.into_iter().map(|mut c| {
-            c.truncate(max_length);
-            c.shrink_to_fit();
-            c
-        });
-        let ir = Arc::new([ch.next().unwrap(), ch.next().unwrap()]);
+        let (mut ears, from) = open_directional(path)?;
+        if from != rate {
+            let resampled = resample_all(&[&ears[0], &ears[1]], from, rate);
+            ears = resampled.try_into().map_err(|_| "It couldn't be resampled.")?;
+        }
+        for ear in &mut ears {
+            ear.truncate(max_length);
+            ear.shrink_to_fit();
+        }
+        let ir = Arc::new(ears);
         self.insert(d, ir.clone(), Self::MAX_BYTES);
         Ok(ir)
     }

@@ -8,9 +8,10 @@ pub fn on_main(f: impl FnOnce() + Send + 'static) {
     DispatchQueue::main().exec_async(f);
 }
 
-/// Run on the main thread after `seconds`.
+/// Run on the main thread after `seconds`. A time that can't be waited for (negative, or not a number) is now.
 pub fn on_main_after(seconds: f64, f: impl FnOnce() + Send + 'static) {
-    let when = DispatchTime::try_from(Duration::from_secs_f64(seconds)).unwrap_or(DispatchTime::NOW);
+    let wait = Duration::try_from_secs_f64(seconds).unwrap_or_default();
+    let when = DispatchTime::try_from(wait).unwrap_or(DispatchTime::NOW);
     let _ = DispatchQueue::main().after(when, f);
 }
 

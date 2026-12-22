@@ -4,6 +4,7 @@ use super::kit::{draw_truncated, mtm, ns, rect, tint, Action, Target};
 use super::plot::*;
 use crate::analysis::{ramp, IrAnalysis, SPEC_RANGE};
 use crate::brir::SpeakerPair;
+use crate::main_queue::on_main;
 use crate::spectrum::{self, Analyzer, TAP};
 use crate::state::{act, every, AppState};
 use objc2::rc::Retained;
@@ -153,7 +154,7 @@ impl Scene {
             lo = lo.min(v + off);
             hi = hi.max(v + off);
         }
-        if !lo.is_finite() {
+        if !lo.is_finite() || !hi.is_finite() {
             (lo, hi) = (-20.0, 10.0);
         }
         lo = lo.max(hi - 60.0);
@@ -615,7 +616,8 @@ define_class!(
         #[unsafe(method(drawRect:))]
         fn draw_rect(&self, dirty: NSRect) {
             let (scene, layer) = self.ivars();
-            let mut scene = scene.borrow_mut();
+            // AppKit decides when views are drawn. Should it be while the scene is in use, draw a moment later.
+            let Ok(mut scene) = scene.try_borrow_mut() else { return redraw_soon() };
             scene.size = self.bounds().size;
             match layer {
                 Layer::Chart => scene.draw(dirty),
@@ -664,15 +666,23 @@ define_class!(
         }
         #[unsafe(method_id(accessibilityLabel))]
         fn accessibility_label(&self) -> Retained<NSString> {
-            let scene = self.ivars().0.borrow();
-            let mut s = format!("BRIR analysis. {}", scene.info);
-            for [title, value, unit, note] in scene.analysis.iter().flat_map(|a| tiles(a)) {
-                s += &format!(". {title}: {value} {unit}, {note}");
+            let mut s = String::from("BRIR analysis");
+            if let Ok(scene) = self.ivars().0.try_borrow() {
+                s += &format!(". {}", scene.info);
+                for [title, value, unit, note] in scene.analysis.iter().flat_map(|a| tiles(a)) {
+                    s += &format!(". {title}: {value} {unit}, {note}");
+                }
             }
             ns(&s)
         }
     }
 );
+fn redraw_soon() {
+    on_main(|| {
+        super::with_main(|m| m.dashboard.analysis.refresh());
+    })
+}
+
 /// The analysis is drawn in three views, one on top of the other, with the live spectrum between the first two.
 #[derive(Clone, Copy, PartialEq)]
 enum Layer {
@@ -693,14 +703,14 @@ impl AnalysisView {
     fn hover(&self, p: Option<NSPoint>) {
         let scene = &self.ivars().0;
         let bands = |s: &Scene| s.analysis.clone().filter(|_| s.choices.tab == Tab::Decay).and_then(|a| s.hovered_band(&a));
-        let (before, after) = {
-            let mut s = scene.borrow_mut();
+        let (before, after, card) = {
+            let Ok(mut s) = scene.try_borrow_mut() else { return };
             let before = bands(&s);
             s.hover = p;
-            (before, bands(&s))
+            (before, bands(&s), s.band_card())
         };
         if before != after {
-            self.setNeedsDisplayInRect(scene.borrow().band_card());
+            self.setNeedsDisplayInRect(card);
         }
         let over = p.is_some();
         super::with_main(|m| m.dashboard.analysis.hover_changed(over));
@@ -798,7 +808,9 @@ fn legend_name(s: usize) -> &'static str {
 fn choose(f: impl FnOnce(&mut Choices)) {
     super::with_main(|m| {
         let pane = &mut m.dashboard.analysis;
-        f(&mut pane.scene.borrow_mut().choices);
+        if let Ok(mut scene) = pane.scene.try_borrow_mut() {
+            f(&mut scene.choices)
+        }
         pane.refresh();
     });
 }
@@ -1028,12 +1040,13 @@ impl AnalysisPane {
 
     /// What was chosen, for the next time the window opens.
     pub fn choices(&self) -> Choices {
-        self.scene.borrow().choices.clone()
+        self.scene.try_borrow().map_or_else(|_| Choices::new(), |s| s.choices.clone())
     }
 
     pub fn update(&mut self, s: &AppState) {
         {
-            let mut scene = self.scene.borrow_mut();
+            // In use only if AppKit let this run while the charts are being drawn. Try again after that.
+            let Ok(mut scene) = self.scene.try_borrow_mut() else { return super::changed() };
             let size = self.root.bounds().size;
             let preamp_shown = scene.choices.tab == Tab::Response;
             let same = scene.info == s.ir_info
@@ -1067,7 +1080,7 @@ impl AnalysisPane {
 
     /// Put the controls in place and redraw.
     fn refresh(&mut self) {
-        let scene = self.scene.borrow();
+        let Ok(scene) = self.scene.try_borrow() else { return redraw_soon() };
         let c = &scene.choices;
         let ready = scene.analysis.is_some();
         let on = |t: Tab| ready && c.tab == t;
@@ -1163,7 +1176,8 @@ impl AnalysisPane {
         }
         let NSSize { width, height } = self.spectrum.bounds().size;
         let count = self.levels.len();
-        if count < 2 {
+        // (`clamp` below panics on a negative or missing height.)
+        if count < 2 || height.is_nan() || height <= 0.0 {
             return;
         }
         // One point at the middle of each band, joined by a smooth curve (a Catmull-Rom spline). The layer's origin

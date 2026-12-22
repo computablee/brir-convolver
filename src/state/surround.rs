@@ -4,6 +4,10 @@ use super::*;
 use crate::log::{self, Channel};
 use crate::main_queue::in_background;
 use crate::surround_test;
+use objc2_foundation::NSException;
+use std::ptr::NonNull;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::OnceLock;
 
 impl AppState {
     /// Make the surround device the macOS output, remembering what it replaces (e.g. GraphWorks EQ).
@@ -21,12 +25,7 @@ impl AppState {
 
     /// Put back the macOS output the surround device replaced.
     pub(super) fn restore_default_output(&self) {
-        let surround = self.virtual_device.or_else(virtual_device::device_id);
-        if surround.is_some() && ca::default_output_device() == surround {
-            if let Some(d) = defaults::string(RESTORE_OUTPUT).and_then(|u| ca::device_for_uid(&u)) {
-                ca::set_default_output_device(d);
-            }
-        }
+        give_output_back(self.virtual_device.or_else(virtual_device::device_id));
         defaults::remove(RESTORE_OUTPUT);
     }
 
@@ -125,6 +124,69 @@ impl AppState {
         } else {
             self.test_playing = false; // it was still being prepared
         }
+    }
+}
+
+/// Returns the device that is the macOS output again, if the surround device was and what it replaced is connected.
+fn give_output_back(surround: Option<ObjectId>) -> Option<ObjectId> {
+    surround.filter(|s| ca::default_output_device() == Some(*s))?;
+    let replaced = defaults::string(RESTORE_OUTPUT).and_then(|uid| ca::device_for_uid(&uid))?;
+    ca::set_default_output_device(replaced).then_some(replaced)
+}
+
+/// If the app is ended by a panic, or by an exception from one of Apple's frameworks, put the macOS output back first.
+/// Otherwise it stays on the surround device, which nobody listens to any more, and the Mac is silent until the output is
+/// changed by hand.
+///
+/// Code that can recover should do so instead of getting here. (`quit` does this when the app ends as it should.)
+///
+/// Call it once NSApplication exists: that sets an exception handler of its own, which is kept and called afterwards.
+pub fn put_output_back_on_failure() {
+    let print = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        print(info);
+        before_failing(&info.to_string());
+    }));
+    type Handler = extern "C" fn(NonNull<NSException>);
+    extern "C" {
+        fn NSGetUncaughtExceptionHandler() -> Option<Handler>;
+        fn NSSetUncaughtExceptionHandler(handler: Option<Handler>);
+    }
+    static APPKIT: OnceLock<Option<Handler>> = OnceLock::new();
+    extern "C" fn uncaught(exception: NonNull<NSException>) {
+        // SAFETY: Foundation passes the exception, which outlives the call.
+        let e = unsafe { exception.as_ref() };
+        before_failing(&format!("{}: {}", e.name(), e.reason().map_or(String::new(), |r| r.to_string())));
+        if let Some(handler) = APPKIT.get().copied().flatten() {
+            handler(exception)
+        }
+    }
+    // SAFETY: the handlers have the signature Foundation documents, and stay valid for the life of the app.
+    unsafe {
+        APPKIT.get_or_init(|| NSGetUncaughtExceptionHandler());
+        NSSetUncaughtExceptionHandler(Some(uncaught));
+    }
+}
+
+/// The app is about to end, in a state that can't be known; nothing of its own is used here. The setting is left as it
+/// is: the next start of the pipeline replaces or removes it.
+fn before_failing(why: &str) {
+    static FAILED: AtomicBool = AtomicBool::new(false);
+    if FAILED.swap(true, Relaxed) {
+        return; // the first one is already seeing to it
+    }
+    log::error(Channel::System, &format!("closing after an error in the app: {why}"));
+    // Core Audio may be waiting for this very thread (its own, say), so ask from another one, and not for long.
+    let (tell, done) = std::sync::mpsc::channel();
+    let ask = move || {
+        if let Some(d) = give_output_back(virtual_device::device_id()) {
+            let name = ca::device_name(d).unwrap_or("the previous device".into());
+            log::notice(Channel::System, &format!("macOS output put back to {name}"));
+        }
+        let _ = tell.send(());
+    };
+    if std::thread::Builder::new().spawn(ask).is_ok() {
+        let _ = done.recv_timeout(Duration::from_secs(1));
     }
 }
 

@@ -166,7 +166,7 @@ impl SpeakerOrder {
         Self::ALL.into_iter().find(|x| x.id() == s)
     }
     pub fn speakers(self) -> Vec<Speaker> {
-        self.id().split('|').map(|s| Speaker::from_id(s).unwrap()).collect()
+        self.id().split('|').filter_map(Speaker::from_id).collect()
     }
     pub fn label(self) -> String {
         let what = [
@@ -278,17 +278,18 @@ impl BrirSet {
             if s.is_height() && !folder.has_heights() {
                 continue;
             }
-            let d = folder.nearest(positions.get(&s).copied().unwrap_or(s.default_direction()));
+            let position = positions.get(&s).copied().unwrap_or(s.default_direction());
+            let (d, path) = folder.nearest(position).ok_or("The folder has no directional BRIRs.")?;
             if s.is_height() && d.elevation < 20 {
                 continue;
             }
-            let wav = open_directional(&folder.files[&d])?;
+            let (ears, rate) = open_directional(path)?;
             if set.sample_rate == 0.0 {
-                set.sample_rate = wav.sample_rate;
-            } else if wav.sample_rate != set.sample_rate {
+                set.sample_rate = rate;
+            } else if rate != set.sample_rate {
                 return Err("Directional BRIRs have mixed sample rates.".into());
             }
-            let [left, right] = <[Vec<f64>; 2]>::try_from(wav.channels).unwrap().map(Arc::new);
+            let [left, right] = ears.map(Arc::new);
             set.speakers.push(SpeakerIr { speaker: s, left, right });
             set.chosen.push(format!("{} {}", s.id(), d.label()));
             set.directions.insert(s, d);
@@ -334,17 +335,14 @@ impl BrirSet {
     }
 }
 
-/// Read one file of a directional folder, which must be stereo (left ear, right ear).
-pub fn open_directional(path: &Path) -> Result<WavFile, String> {
+/// Read one file of a directional folder, which must be stereo: the left and the right ear, and the sample rate.
+pub fn open_directional(path: &Path) -> Result<([Vec<f64>; 2], f64), String> {
     let wav = WavFile::open(path)?;
-    if wav.channel_count() != 2 {
-        return Err(format!(
-            "{} has {} channels; directional BRIRs are stereo (left ear, right ear).",
-            file_name(path),
-            wav.channel_count()
-        ));
-    }
-    Ok(wav)
+    let ears = wav.channels.try_into().map_err(|c: Vec<_>| {
+        let name = file_name(path);
+        format!("{name} has {} channels; directional BRIRs are stereo (left ear, right ear).", c.len())
+    })?;
+    Ok((ears, wav.sample_rate))
 }
 
 pub fn file_name(p: &Path) -> String {
@@ -419,9 +417,10 @@ impl DirectionalFolder {
         ((-90..=90).contains(&d.elevation) && (-360..=360).contains(&d.azimuth)).then_some(d)
     }
 
-    /// The exported direction closest to `d`; ties go to the lowest (elevation, azimuth).
-    pub fn nearest(&self, d: Direction) -> Direction {
-        *self.files.keys().min_by(|a, b| a.angle(d).total_cmp(&b.angle(d)).then(a.cmp(b))).unwrap()
+    /// The exported direction closest to `d`, and its file; ties go to the lowest (elevation, azimuth).
+    pub fn nearest(&self, d: Direction) -> Option<(Direction, &Path)> {
+        let closest = self.files.iter().min_by(|(a, _), (b, _)| a.angle(d).total_cmp(&b.angle(d)).then(a.cmp(b)));
+        closest.map(|(d, path)| (*d, path.as_path()))
     }
     pub fn has_heights(&self) -> bool {
         self.files.keys().any(|d| d.elevation >= 20)
@@ -606,6 +605,21 @@ pub fn format_name(s: &BTreeSet<Speaker>, extra_ear_level: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `DirectionalFolder::open` never makes one, but nothing that uses it may count on that.
+    #[test]
+    fn a_folder_without_files_is_an_error() {
+        let empty = DirectionalFolder { files: BTreeMap::new() };
+        assert!(empty.nearest(Direction::new(0, 0)).is_none());
+        assert!(BrirSet::from_folder(&empty, &BTreeMap::new()).is_err());
+    }
+
+    #[test]
+    fn speaker_orders_name_eight_speakers() {
+        for order in SpeakerOrder::ALL {
+            assert_eq!(BTreeSet::from_iter(order.speakers()).len(), 8, "{}", order.id());
+        }
+    }
 
     #[test]
     fn directional_names() {

@@ -66,9 +66,11 @@ pub fn series_name(s: usize) -> &'static str {
 /// A line through points, as it is stroked for a series.
 pub struct Line(Retained<NSBezierPath>);
 impl Line {
+    /// Points that aren't numbers are left out: AppKit throws an exception over one, which ends the app.
     pub fn new(points: impl IntoIterator<Item = (f64, f64)>) -> Line {
         let p = NSBezierPath::new();
-        for (i, (x, y)) in points.into_iter().enumerate() {
+        let points = points.into_iter().filter(|(x, y)| x.is_finite() && y.is_finite());
+        for (i, (x, y)) in points.enumerate() {
             let at = NSPoint::new(x, y);
             if i == 0 {
                 p.moveToPoint(at)
@@ -98,6 +100,10 @@ pub fn segment(a: (f64, f64), b: (f64, f64)) -> Line {
 }
 
 pub fn fill(color: &NSColor, r: NSRect, radius: f64) {
+    let NSRect { origin: o, size: s } = r;
+    if ![o.x, o.y, s.width, s.height].iter().all(|v| v.is_finite()) {
+        return; // as for points in `Line::new`
+    }
     color.setFill();
     NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(r, radius, radius).fill();
 }
@@ -284,4 +290,22 @@ pub fn rounded_digits(size: f64) -> Option<Retained<NSFont>> {
     let font = system_font(Face::Digits, size, weight)?;
     let round = font.fontDescriptor().fontDescriptorWithDesign(rounded);
     round.and_then(|d| NSFont::fontWithDescriptor_size(&d, size)).or(Some(font))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Without the checks, AppKit's exception ends the test run.
+    #[test]
+    fn numbers_that_cannot_be_drawn_are_left_out() {
+        let bad = [f64::NAN, f64::INFINITY, f64::NEG_INFINITY];
+        for v in bad {
+            let line = Line::new([(v, 0.0), (0.0, 0.0), (1.0, v), (2.0, 2.0)]);
+            assert_eq!(line.0.elementCount(), 2);
+            fill(&white(1.0), rect(0.0, v, 10.0, 10.0), 4.0);
+            fill(&white(1.0), rect(0.0, 0.0, v, 10.0), 4.0);
+        }
+        assert!(Line::new(bad.map(|v| (v, v))).0.isEmpty());
+    }
 }

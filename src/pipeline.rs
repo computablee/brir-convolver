@@ -123,7 +123,7 @@ impl Pipeline {
             (kAudioAggregateDeviceIsPrivateKey, &yes),
             (kAudioAggregateDeviceIsStackedKey, &no),
         ]);
-        let add = |key: &CStr, v: &NSObject| dict.insert(&*NSString::from_str(key.to_str().unwrap()), v);
+        let add = |key: &CStr, v: &NSObject| dict.insert(&*NSString::from_str(&key.to_string_lossy()), v);
         let output_sub = describe(&[(kAudioSubDeviceUIDKey, &output_uid)]);
         let fallback_rate;
 
@@ -523,7 +523,8 @@ impl RenderContext {
         let (o1, out_stride) = if out_ch >= 2 {
             (o0.wrapping_add(1), out_ch)
         } else {
-            match outs.get(1).filter(|b| !b.mData.is_null()) {
+            // The second channel must have room for as many frames as the first, which decides how many are written.
+            match outs.get(1).filter(|b| !b.mData.is_null() && b.mDataByteSize >= out0.mDataByteSize) {
                 Some(b) => (b.mData.cast(), 1),
                 None => (o0, 1), // mono device: R overwrites L; acceptable edge case
             }

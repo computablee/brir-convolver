@@ -43,7 +43,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use meters::Meters;
-pub use surround::{install_virtual_device, uninstall_virtual_device};
+pub use surround::{install_virtual_device, put_output_back_on_failure, uninstall_virtual_device};
 
 thread_local! {
     static STATE: RefCell<Option<AppState>> = const { RefCell::new(None) };

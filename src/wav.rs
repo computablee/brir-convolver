@@ -1,8 +1,8 @@
 //! WAV reading and impulse-response resampling.
 
+use crate::parallel::in_parallel;
 use objc2_foundation::{NSData, NSDataReadingOptions, NSString};
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 /// Minimal, exact WAV reader. Decodes integer PCM (8/16/24/32-bit) and IEEE float (32/64-bit),
 /// including WAVE_FORMAT_EXTENSIBLE, straight to f64 with no dithering, resampling or gain.
@@ -135,9 +135,11 @@ impl WavFile {
                     .collect()
             })
             .collect();
-        // One NaN in a filter makes everything played through it NaN.
-        if is_float && channels.iter().flatten().any(|v| !v.is_finite()) {
-            return Err("WAV file contains samples that aren't numbers (NaN or infinity).".into());
+        // One NaN in a filter makes everything played through it NaN. A 64-bit float can also hold numbers whose square
+        // is infinite, which does the same, and leaves the analysis with nothing it can draw. No audio needs more than a
+        // 32-bit float can hold.
+        if is_float && channels.iter().flatten().any(|v| v.is_nan() || v.abs() > f32::MAX as f64) {
+            return Err("WAV file contains samples that aren't usable numbers (NaN, infinite or absurdly large).".into());
         }
         Ok(WavFile { channels, sample_rate: rate as f64, bits_per_sample: bits, is_float })
     }
@@ -277,22 +279,7 @@ pub fn resample_all(paths: &[&[f64]], src: f64, dst: f64) -> Vec<Vec<f64>> {
         return paths.iter().map(|p| p.to_vec()).collect();
     }
     let resampler = Resampler::new(src, dst, paths.iter().map(|p| p.len()).max().unwrap_or(0));
-    let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).min(paths.len());
-    let next = AtomicUsize::new(0);
-    // Each worker takes the next path until there are none left.
-    let work = || {
-        let mut done = vec![];
-        while let Some((i, p)) = Some(next.fetch_add(1, Relaxed)).and_then(|i| Some((i, paths.get(i)?))) {
-            done.push((i, resampler.run(p)));
-        }
-        done
-    };
-    let mut all: Vec<(usize, Vec<f64>)> = std::thread::scope(|s| {
-        let jobs: Vec<_> = (0..workers).map(|_| s.spawn(work)).collect();
-        jobs.into_iter().flat_map(|j| j.join().unwrap()).collect()
-    });
-    all.sort_by_key(|(i, _)| *i);
-    all.into_iter().map(|(_, y)| y).collect()
+    in_parallel(paths, |p| resampler.run(p))
 }
 
 fn bessel_i0(x: f64) -> f64 {
@@ -349,6 +336,21 @@ mod tests {
         for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
             assert!(WavFile::parse(&wav(2, 48_000, 8, &[0.0, 0.0, v, 0.0])).is_err());
         }
+    }
+
+    /// A 64-bit float can hold numbers whose square is infinite.
+    #[test]
+    fn rejects_absurdly_large_samples() {
+        let file = |v: f64| {
+            let mut d = wav(1, 48_000, 8, &[]);
+            d[34..36].copy_from_slice(&64u16.to_le_bytes()); // bits per sample
+            d.truncate(40);
+            d.extend(16u32.to_le_bytes());
+            d.extend([0.5, v].iter().flat_map(|v| v.to_le_bytes()));
+            WavFile::parse(&d)
+        };
+        assert_eq!(file(-1.5).unwrap().channels, [[0.5, -1.5]]);
+        assert!(file(1e200).is_err() && file(-1e200).is_err());
     }
 
     #[test]

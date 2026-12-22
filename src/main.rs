@@ -10,6 +10,7 @@ mod head;
 mod head_tracking;
 mod log;
 mod main_queue;
+mod parallel;
 mod pipeline;
 mod selftest;
 mod spectrum;

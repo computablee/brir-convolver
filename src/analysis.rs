@@ -1,6 +1,7 @@
 //! Everything the analysis window shows, computed from the source IR.
 
 use crate::brir::TrueStereoIr;
+use crate::parallel::in_parallel;
 use crate::vdsp::RealFft;
 use std::f64::consts::{PI, SQRT_2};
 
@@ -94,15 +95,6 @@ pub const SPEC_RANGE: f32 = 96.0;
 /// pixels to go on.
 const SPEC_HOP: usize = 64;
 const SPEC_MAX_FRAMES: usize = 4096;
-
-/// `f` of each item, on a thread of its own each. For a handful of items that take milliseconds.
-fn in_parallel<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
-    let f = &f;
-    std::thread::scope(|s| {
-        let jobs: Vec<_> = items.iter().map(|x| s.spawn(move || f(x))).collect();
-        jobs.into_iter().map(|j| j.join().unwrap()).collect()
-    })
-}
 
 fn energy(x: &[f64]) -> f64 {
     x.iter().fold(0.0, |a, v| a + v * v)
