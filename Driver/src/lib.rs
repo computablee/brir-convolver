@@ -613,6 +613,9 @@ unsafe extern "C" fn set_property_data(
         }
         VOLUME => {
             let v = data.cast::<f32>().read_unaligned();
+            if v.is_nan() {
+                return ILLEGAL_OPERATION; // `clamp` lets it through, and every sample would become NaN
+            }
             let s = if selector == LEVEL_SCALAR { v.clamp(0.0, 1.0) } else { db_to_scalar(v) };
             VOLUME_SCALAR.store(s.to_bits(), SeqCst);
             notify(VOLUME, [LEVEL_SCALAR, LEVEL_DECIBELS]);

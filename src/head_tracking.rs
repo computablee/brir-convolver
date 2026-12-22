@@ -28,6 +28,8 @@ const ROUNDING: &str = "headTrackingRounding";
 
 /// Seconds without a face before the pose eases back to forward.
 const HOLD_WHEN_LOST: f64 = 2.0;
+/// Seconds without a frame before the camera counts as gone. It delivers 20 a second.
+const CAMERA_STALLED: f64 = 1.0;
 /// Smoothing time constants (s): following a face, and easing back after losing it.
 const FOLLOW_TAU: f64 = 0.08;
 const RETURN_TAU: f64 = 0.5;
@@ -98,6 +100,8 @@ pub struct HeadTracking {
     pub calibration_problem: Option<String>,
 
     tracker: HeadTracker,
+    /// When the camera last delivered a frame, with or without a face.
+    last_frame_time: f64,
     last_pose_time: f64,
     last_face_time: f64,
     attached: Option<Attached>,
@@ -134,6 +138,7 @@ impl HeadTracking {
             countdown: 0,
             calibration_problem: None,
             tracker: HeadTracker::new(),
+            last_frame_time: 0.0,
             last_pose_time: 0.0,
             last_face_time: 0.0,
             attached: None,
@@ -387,6 +392,7 @@ impl HeadTracking {
                 Ok(()) => {
                     self.last_face_time = uptime();
                     self.last_pose_time = self.last_face_time;
+                    self.last_frame_time = self.last_face_time;
                 }
                 Err(e) => self.message = Some(format!("Camera: {e}")),
             }
@@ -399,9 +405,26 @@ impl HeadTracking {
 
     /// A reading from the camera: Vision's angles for the largest face, or None when no face is seen.
     pub fn ingest(&mut self, r: Option<RawPose>) {
-        if !self.camera_running() {
-            return;
+        if self.camera_running() {
+            self.last_frame_time = uptime();
+            // An angle that isn't a number would stay in the smoothed pose for good, and no direction is nearest to it.
+            self.follow(r.filter(|r| r.yaw.is_finite() && r.pitch.is_finite()));
         }
+    }
+
+    /// Readings stop when the camera does (unplugged, taken by another app, the lid closed), and with them everything
+    /// that depends on time passing. Called regularly while audio runs, this stands in for them, so that the speakers
+    /// ease back to the front as they do when no face is seen. Returns whether it did anything.
+    pub fn check_camera(&mut self) -> bool {
+        let stalled = self.camera_running() && uptime() - self.last_frame_time > CAMERA_STALLED;
+        if stalled {
+            self.follow(None);
+        }
+        stalled
+    }
+
+    /// Move the pose towards a reading, or back to the front without one.
+    fn follow(&mut self, r: Option<RawPose>) {
         self.raw = r;
         self.face_visible = r.is_some();
         let now = uptime();
@@ -590,25 +613,28 @@ fn median(v: &[RawPose]) -> RawPose {
 
 type EarPair = Arc<[Vec<f64>; 2]>;
 
-/// Directional BRIRs loaded for head tracking, resampled to the convolver's rate.
+/// Directional BRIRs loaded for head tracking, resampled to the convolver's rate. Holds the ones used last, up to a
+/// size in memory: a number of entries alone says little when one can take 200 KB or 20 MB.
 #[derive(Default)]
 struct IrCache {
     rate: f64,
     max_length: usize,
     store: BTreeMap<Direction, EarPair>,
+    /// Least recently used first.
     order: VecDeque<Direction>,
+    bytes: usize,
 }
 
 impl IrCache {
-    /// About 50 MB for 0.5 s BRIRs at 48 kHz.
-    const CAPACITY: usize = 96;
+    /// About 170 directions of 0.5 s at 48 kHz.
+    const MAX_BYTES: usize = 64 << 20;
 
     fn ir(&mut self, d: Direction, path: &Path, rate: f64, max_length: usize) -> Result<EarPair, String> {
         if rate != self.rate || max_length != self.max_length {
             *self = IrCache { rate, max_length, ..Default::default() };
         }
-        if let Some(hit) = self.store.get(&d) {
-            return Ok(hit.clone());
+        if let Some(hit) = self.get(d) {
+            return Ok(hit);
         }
         let wav = open_directional(path)?;
         let ch = if wav.sample_rate != rate {
@@ -622,11 +648,50 @@ impl IrCache {
             c
         });
         let ir = Arc::new([ch.next().unwrap(), ch.next().unwrap()]);
-        self.store.insert(d, ir.clone());
-        self.order.push_back(d);
-        if self.order.len() > Self::CAPACITY {
-            self.store.remove(&self.order.pop_front().unwrap());
-        }
+        self.insert(d, ir.clone(), Self::MAX_BYTES);
         Ok(ir)
+    }
+
+    fn get(&mut self, d: Direction) -> Option<EarPair> {
+        let hit = self.store.get(&d)?.clone();
+        self.order.retain(|o| *o != d);
+        self.order.push_back(d);
+        Some(hit)
+    }
+
+    /// Add an entry that isn't there yet, making room for it. The newest one always stays, whatever its size.
+    fn insert(&mut self, d: Direction, ir: EarPair, max_bytes: usize) {
+        let size = |ir: &EarPair| ir.iter().map(|ear| size_of_val(&ear[..])).sum::<usize>();
+        self.bytes += size(&ir);
+        self.store.insert(d, ir);
+        self.order.push_back(d);
+        while self.bytes > max_bytes && self.order.len() > 1 {
+            let oldest = self.order.pop_front().and_then(|d| self.store.remove(&d));
+            self.bytes -= oldest.as_ref().map_or(0, size);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_cache_keeps_what_was_used_last_within_its_size() {
+        let mut c = IrCache::default();
+        let d = |a| Direction::new(0, a);
+        let ir = |n| Arc::new([vec![0.0; n], vec![0.0; n]]); // 16 n bytes
+        for a in 0..3 {
+            c.insert(d(a), ir(100), 4800);
+        }
+        assert!(c.get(d(0)).is_some()); // so 1 is now the least recently used
+        c.insert(d(3), ir(100), 4800);
+        assert!(c.get(d(1)).is_none() && c.get(d(0)).is_some() && c.get(d(2)).is_some());
+        assert_eq!((c.bytes, c.store.len(), c.order.len()), (4800, 3, 3));
+        // One that is larger than the whole cache replaces everything, and is replaced in turn.
+        c.insert(d(9), ir(1000), 4800);
+        assert_eq!((c.bytes, c.store.len(), c.order.len()), (16_000, 1, 1));
+        c.insert(d(1), ir(100), 4800);
+        assert_eq!((c.bytes, c.store.len()), (1600, 1));
     }
 }

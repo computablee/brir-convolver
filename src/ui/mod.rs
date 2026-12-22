@@ -9,7 +9,7 @@ mod kit;
 mod plot;
 mod settings;
 
-use crate::main_queue::on_main;
+use crate::main_queue::{on_main, on_main_after};
 use crate::state::{self, act, AppState};
 use analysis::Choices;
 use block2::RcBlock;
@@ -104,7 +104,9 @@ pub fn readings_changed() {
     if !REFRESH_PENDING.replace(true) {
         on_main(|| {
             REFRESH_PENDING.set(false);
-            state::with(refresh)
+            if state::with(refresh).is_none() {
+                on_main_after(0.05, readings_changed); // the state is being changed: look again afterwards
+            }
         })
     }
 }

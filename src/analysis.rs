@@ -16,12 +16,18 @@ impl TrueFft {
     /// `x` must hold exactly n samples.
     fn forward(&self, x: &[f64]) -> Spectrum {
         let half = self.0.n / 2;
-        let (mut re, mut im) = (vec![0.0; half + 1], vec![0.0; half + 1]);
+        let mut s = (vec![0.0; half + 1], vec![0.0; half + 1]);
+        self.forward_into(x, &mut s);
+        s
+    }
+    /// The same, into a spectrum that is used again.
+    fn forward_into(&self, x: &[f64], (re, im): &mut Spectrum) {
+        let half = self.0.n / 2;
         self.0.forward(x, &mut re[..half], &mut im[..half]);
-        re.iter_mut().chain(&mut im).for_each(|v| *v /= 2.0);
+        re.iter_mut().chain(im.iter_mut()).for_each(|v| *v /= 2.0);
         re[half] = im[0];
         im[0] = 0.0;
-        (re, im)
+        im[half] = 0.0;
     }
     fn inverse(&self, (mut re, mut im): Spectrum) -> Vec<f64> {
         let half = self.0.n / 2;
@@ -66,6 +72,8 @@ pub struct IrAnalysis {
 
     // Spectrograms
     pub spec_frames: usize,
+    /// Samples from one frame to the next.
+    pub spec_hop: usize,
     pub spec_rows: usize,
     pub spec_f_min: f64,
     pub spec_f_max: f64,
@@ -80,6 +88,21 @@ pub const PATH_NAMES: [&str; 4] = ["L spk → L ear", "L spk → R ear", "R spk 
 pub const SHORT_NAMES: [&str; 4] = ["L→L", "L→R", "R→L", "R→R"];
 pub const EAR_NAMES: [&str; 2] = ["Left ear", "Right ear"];
 pub const SPEC_RANGE: f32 = 96.0;
+
+/// Samples between spectrogram frames, and the most frames there can be. Longer BRIRs (over 5 s at 48 kHz) get a
+/// longer hop: without a limit the picture grows past what a layer can show, and takes memory for detail that has no
+/// pixels to go on.
+const SPEC_HOP: usize = 64;
+const SPEC_MAX_FRAMES: usize = 4096;
+
+/// `f` of each item, on a thread of its own each. For a handful of items that take milliseconds.
+fn in_parallel<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let f = &f;
+    std::thread::scope(|s| {
+        let jobs: Vec<_> = items.iter().map(|x| s.spawn(move || f(x))).collect();
+        jobs.into_iter().map(|j| j.join().unwrap()).collect()
+    })
+}
 
 fn energy(x: &[f64]) -> f64 {
     x.iter().fold(0.0, |a, v| a + v * v)
@@ -158,7 +181,7 @@ impl IrAnalysis {
         let paths: Vec<&[f64]> = padded.iter().map(|p| &p[..l]).collect();
         let fft = TrueFft::new(n);
         let half = n / 2;
-        let specs: Vec<Spectrum> = padded.iter().map(|p| fft.forward(p)).collect();
+        let specs: Vec<Spectrum> = in_parallel(&padded, |p| fft.forward(p));
         let hz = |k: usize| k as f64 * sr / n as f64;
         let add = |a: &[f64], b: &[f64]| -> Vec<f64> { a.iter().zip(b).map(|(x, y)| x + y).collect() };
         let sums: Vec<Spectrum> = [(0, 2), (1, 3)]
@@ -233,8 +256,7 @@ impl IrAnalysis {
             let mul = |a: &[f64]| a.iter().zip(w).map(|(x, y)| x * y).collect();
             fft.inverse((mul(&s.0), mul(&s.1)))
         };
-        let (mut band_rt60, mut band_method) = (vec![], vec![]);
-        for fc in &band_centers {
+        let bands = in_parallel(&band_centers, |fc| {
             let (lo, hi) = (fc / SQRT_2, fc * SQRT_2);
             let taper = 2f64.powf(1.0 / 6.0);
             let w: Vec<f64> = (0..=half)
@@ -258,16 +280,15 @@ impl IrAnalysis {
                 }
             }
             let edc = schroeder_db(&e);
-            let (t, method) = if let Some(t) = fit(&edc, -5.0, -25.0) {
+            if let Some(t) = fit(&edc, -5.0, -25.0) {
                 (Some(t), "T20")
             } else if let Some(t) = fit(&edc, -5.0, -15.0) {
                 (Some(t), "T10")
             } else {
                 (None, "—")
-            };
-            band_rt60.push(t);
-            band_method.push(method);
-        }
+            }
+        });
+        let (band_rt60, band_method): (Vec<_>, Vec<_>) = bands.into_iter().unzip();
         let mids: Vec<f64> = band_centers
             .iter()
             .zip(&band_rt60)
@@ -332,7 +353,8 @@ impl IrAnalysis {
         }
 
         // --- Spectrograms ---
-        let (w, hop, nfft, rows) = (1024usize, 64usize, 4096usize, 256usize);
+        let (w, nfft, rows) = (1024usize, 4096usize, 256usize);
+        let hop = SPEC_HOP.max(l.div_ceil(SPEC_MAX_FRAMES));
         let sfft = TrueFft::new(nfft);
         let window: Vec<f64> = (0..w).map(|i| 0.5 - 0.5 * (2.0 * PI * i as f64 / w as f64).cos()).collect();
         let frames = l.div_ceil(hop);
@@ -341,10 +363,11 @@ impl IrAnalysis {
         let edges: Vec<f64> =
             (0..=rows).map(|r| f_min * (f_max / f_min).powf(r as f64 / rows as f64) / s_bin).collect();
         let nb = nfft / 2 + 1;
-        let mut gmax = -300f32;
-        let mut frame = vec![0.0; nfft];
-        let mut spec_db: Vec<Vec<f32>> = vec![vec![-300.0; rows * frames]; 4];
-        for (p, db) in paths.iter().zip(&mut spec_db) {
+        let mut spec_db: Vec<Vec<f32>> = in_parallel(&paths, |p| {
+            let mut db = vec![-300f32; rows * frames];
+            let mut frame = vec![0.0; nfft];
+            let mut spectrum = (vec![0.0; nb], vec![0.0; nb]);
+            let mut pw = vec![0.0; nb];
             for f in 0..frames {
                 let c = f * hop;
                 for i in 0..w {
@@ -353,8 +376,10 @@ impl IrAnalysis {
                         _ => 0.0,
                     };
                 }
-                let (re, im) = sfft.forward(&frame);
-                let pw: Vec<f64> = re.iter().zip(&im).map(|(r, i)| r * r + i * i).collect();
+                sfft.forward_into(&frame, &mut spectrum);
+                for (pw, (r, i)) in pw.iter_mut().zip(spectrum.0.iter().zip(&spectrum.1)) {
+                    *pw = r * r + i * i;
+                }
                 for r in 0..rows {
                     let (k1, k2) = (edges[r], edges[r + 1]);
                     let v = if k2 - k1 < 1.0 {
@@ -366,12 +391,12 @@ impl IrAnalysis {
                         let bins = &pw[k1.ceil() as usize..=(k2 as usize).min(nb - 1)];
                         bins.iter().sum::<f64>() / bins.len() as f64
                     };
-                    let v = (10.0 * v.max(1e-30).log10()) as f32;
-                    db[(rows - 1 - r) * frames + f] = v;
-                    gmax = gmax.max(v);
+                    db[(rows - 1 - r) * frames + f] = (10.0 * v.max(1e-30).log10()) as f32;
                 }
             }
-        }
+            db
+        });
+        let gmax = spec_db.iter().flatten().fold(-300f32, |m, v| m.max(*v));
         spec_db.iter_mut().flatten().for_each(|v| *v -= gmax);
 
         let imp_len = l.min((0.1 * sr) as usize);
@@ -395,6 +420,7 @@ impl IrAnalysis {
             ild_direct: ild,
             itd_micros: itd,
             spec_frames: frames,
+            spec_hop: hop,
             spec_rows: rows,
             spec_f_min: f_min,
             spec_f_max: f_max,
@@ -440,4 +466,31 @@ pub fn ramp(t: f64) -> [u8; 3] {
         let (a, b) = (c0[k] as f64, c1[k] as f64);
         (a + (b - a) * u).round().clamp(0.0, 255.0) as u8
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::brir::{Speaker, SpeakerPair};
+    use crate::selftest::synthetic_set;
+
+    fn analyse(frames: usize) -> IrAnalysis {
+        IrAnalysis::compute(&synthetic_set(&[Speaker::FL, Speaker::FR], frames).pair(SpeakerPair::Front).unwrap())
+    }
+
+    #[test]
+    fn spectrograms_have_a_largest_size() {
+        let a = analyse(48_000);
+        assert_eq!((a.spec_hop, a.spec_frames), (64, 750));
+        let a = analyse(400_000);
+        assert!(a.spec_frames <= SPEC_MAX_FRAMES && a.spec_hop * a.spec_frames >= a.length);
+        assert_eq!(a.spec_db[3].len(), a.spec_frames * a.spec_rows);
+    }
+
+    #[test]
+    fn very_short_responses_are_analysed() {
+        for frames in [1, 2, 50] {
+            assert_eq!(analyse(frames).length, frames);
+        }
+    }
 }

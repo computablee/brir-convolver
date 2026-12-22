@@ -275,8 +275,9 @@ level difference, and the first reflections.
 ## Rebuild / self-test only
 
 ```
-./build.sh --test                  # self-test with built-in synthetic BRIRs (stereo, 7.1, 7.1.4) + driver test
+./build.sh --test                  # unit tests, self-test with built-in synthetic BRIRs (stereo, 7.1, 7.1.4), driver test
 ./build.sh --test path/to/brir.wav # or with your own
+"build/BRIR Convolver.app/Contents/MacOS/BRIRConvolver" --bench   # timings, for comparing two builds
 ```
 
 The app and the driver are written in Rust (`src/` and `Driver/src/`), with AppKit for the interface.

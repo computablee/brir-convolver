@@ -27,8 +27,9 @@ pub fn string(key: &str) -> Option<String> {
 pub fn bool(key: &str) -> Option<bool> {
     number(key).map(|n| n.as_bool())
 }
+/// Never NaN or infinite, which a string or a damaged settings file can hold.
 pub fn f64(key: &str) -> Option<f64> {
-    number(key).map(|n| n.as_f64())
+    number(key).map(|n| n.as_f64()).filter(|v| v.is_finite())
 }
 pub fn usize(key: &str) -> Option<usize> {
     number(key).and_then(|n| usize::try_from(n.as_i64()).ok())

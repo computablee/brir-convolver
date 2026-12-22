@@ -167,7 +167,12 @@ impl Pipeline {
 
         let agg = create_aggregate(&dict).or_else(|st| check(st, "Creating aggregate device").map(|_| UNKNOWN))?;
         p.aggregate = agg;
-        p.sample_rate = ca::nominal_sample_rate(agg).unwrap_or(fallback_rate);
+        // While Core Audio reconfigures devices, a rate can read as 0. Everything is worked out from this one (the
+        // BRIR would be resampled to nothing), so fail, and let the caller try again.
+        p.sample_rate = [ca::nominal_sample_rate(agg).unwrap_or(0.0), fallback_rate]
+            .into_iter()
+            .find(|r| r.is_finite() && *r > 0.0)
+            .ok_or("Core Audio reports no sample rate for the output device yet.")?;
         const PAD: &str = "             ";
         log::notice(
             Channel::Pipeline,

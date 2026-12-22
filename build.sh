@@ -9,12 +9,13 @@ export MACOSX_DEPLOYMENT_TARGET=14.4
 TARGET=aarch64-apple-darwin
 OUT="${CARGO_TARGET_DIR:-target}/$TARGET/release"
 
+echo "Compiling…"
+cargo build --release --locked --workspace --target "$TARGET"
+
+# Only now that it compiles is the previous build replaced.
 APP="build/BRIR Convolver.app"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-
-echo "Compiling…"
-cargo build --release --locked --workspace --target "$TARGET"
 cp "$OUT/BRIRConvolver" "$APP/Contents/MacOS/BRIRConvolver"
 
 cp Info.plist "$APP/Contents/Info.plist"
@@ -49,6 +50,8 @@ codesign --force --sign - --timestamp=none "$APP" >/dev/null
 echo "Built: $(pwd)/$APP"
 
 if [[ "${1:-}" == "--test" ]]; then
+    echo "Unit tests…"
+    cargo test --quiet --locked --workspace --target "$TARGET"
     # Optional second argument: a BRIR WAV to test with. Without it a synthetic BRIR is used.
     "$APP/Contents/MacOS/BRIRConvolver" --selftest "${2:-}"
     echo "Driver test…"

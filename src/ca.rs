@@ -212,9 +212,18 @@ pub unsafe fn buffers<'a>(list: *const AudioBufferList) -> &'a [AudioBuffer] {
 }
 
 pub fn channel_count(dev: ObjectId, scope: u32) -> usize {
-    let Some((buf, _)) = get_raw(dev, kAudioDevicePropertyStreamConfiguration, scope) else { return 0 };
-    // SAFETY: this property is an AudioBufferList.
-    unsafe { buffers(buf.as_ptr().cast()) }.iter().map(|b| b.mNumberChannels as usize).sum()
+    let Some((buf, size)) = get_raw(dev, kAudioDevicePropertyStreamConfiguration, scope) else { return 0 };
+    let list = buf.as_ptr().cast::<AudioBufferList>();
+    // SAFETY: this property is an AudioBufferList. Its count comes from the device's driver, which can be anybody's, so
+    // the list is read only if that many buffers fit in what was returned.
+    let buffers = unsafe {
+        let count = (*list).mNumberBuffers as usize;
+        if size < offset_of!(AudioBufferList, mBuffers) + count * size_of::<AudioBuffer>() {
+            return 0;
+        }
+        buffers(list)
+    };
+    buffers.iter().map(|b| b.mNumberChannels as usize).sum()
 }
 pub fn nominal_sample_rate(dev: ObjectId) -> Option<f64> {
     get(dev, kAudioDevicePropertyNominalSampleRate, GLOBAL, 0f64)

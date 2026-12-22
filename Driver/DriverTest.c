@@ -209,6 +209,10 @@ int main(int argc, const char* argv[]) {
     Read(16000 + N, dst, N);
     CHECK(MaxDiff(dst, src, N * CH, 0.25f) < 1e-7 && fabs(db - 40 * log10(0.5)) < 1e-3 && gChanges > 0,
           "volume 0.5 → gain 0.25 (%.2f dB), listeners notified", db);
+    Float32 notANumber = NAN, scalar = 0;
+    OSStatus refused = Set(VOLUME, kAudioLevelControlPropertyScalarValue, sizeof(notANumber), &notANumber);
+    Get(VOLUME, kAudioLevelControlPropertyScalarValue, kAudioObjectPropertyScopeGlobal, 0, NULL, sizeof(scalar), &scalar, NULL);
+    CHECK(refused != 0 && scalar == 0.5f, "a volume that isn't a number is refused");
     Float32 conv = 1.0f;
     Get(VOLUME, kAudioLevelControlPropertyConvertScalarToDecibels, kAudioObjectPropertyScopeGlobal, 0, NULL, sizeof(conv), &conv, NULL);
     CHECK(conv == 0, "scalar 1 converts to 0 dB");

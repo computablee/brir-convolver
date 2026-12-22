@@ -300,13 +300,22 @@ impl BrirSet {
         if rate == self.sample_rate {
             return self.clone();
         }
-        // Each path is independent, so resample them in parallel.
-        let paths: Vec<&[f64]> = self.speakers.iter().flat_map(|s| [&s.left[..], &s.right[..]]).collect();
-        let mut out = resample_all(&paths, self.sample_rate, rate).into_iter().map(Arc::new);
-        let speakers = self
-            .speakers
-            .iter()
-            .map(|s| SpeakerIr { speaker: s.speaker, left: out.next().unwrap(), right: out.next().unwrap() })
+        // Speakers can have a response in common: both of a symmetric pair, or the centre and the LFE. Resample each
+        // one once, and share the result as the original is shared.
+        let mut distinct: Vec<&Ir> = vec![];
+        let mut index = |ir| {
+            let found = distinct.iter().position(|d| Arc::ptr_eq(d, ir) || *d == ir);
+            found.unwrap_or_else(|| {
+                distinct.push(ir);
+                distinct.len() - 1
+            })
+        };
+        let places: Vec<_> = self.speakers.iter().map(|s| (s.speaker, index(&s.left), index(&s.right))).collect();
+        let paths: Vec<&[f64]> = distinct.iter().map(|ir| &ir[..]).collect();
+        let out: Vec<Ir> = resample_all(&paths, self.sample_rate, rate).into_iter().map(Arc::new).collect();
+        let speakers = places
+            .into_iter()
+            .map(|(speaker, l, r)| SpeakerIr { speaker, left: out[l].clone(), right: out[r].clone() })
             .collect();
         BrirSet { speakers, sample_rate: rate, ..self.clone() }
     }
@@ -382,9 +391,9 @@ pub struct DirectionalFolder {
 
 impl DirectionalFolder {
     pub fn open(path: &Path) -> Result<Self, String> {
-        let files: BTreeMap<_, _> = std::fs::read_dir(path)
-            .into_iter()
-            .flatten()
+        // "No BRIR files" would be misleading for a folder that macOS won't let us read.
+        let entries = std::fs::read_dir(path).map_err(|e| format!("Can't read {}: {e}", file_name(path)))?;
+        let files: BTreeMap<_, _> = entries
             .flatten()
             .filter_map(|e| Some((Self::parse(e.file_name().to_str()?)?, e.path())))
             .collect();
@@ -406,7 +415,8 @@ impl DirectionalFolder {
             return None;
         }
         let (e, a) = core[..dot].split_once("_A")?;
-        Some(Direction::new(e.parse().ok()?, a.parse().ok()?))
+        let d = Direction::new(e.parse().ok()?, a.parse().ok()?);
+        ((-90..=90).contains(&d.elevation) && (-360..=360).contains(&d.azimuth)).then_some(d)
     }
 
     /// The exported direction closest to `d`; ties go to the lowest (elevation, azimuth).
@@ -590,5 +600,35 @@ pub fn format_name(s: &BTreeSet<Speaker>, extra_ear_level: usize) -> String {
         (1, 0, 0) if extra_ear_level == 0 && only(&[FL, FR]) => "one side of stereo".into(),
         (_, 0, _) => format!("{ear}.{lfe}"),
         _ => format!("{ear}.{lfe}.{heights}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn directional_names() {
+        assert_eq!(DirectionalFolder::parse("BRIR_E-15_A30.wav"), Some(Direction::new(-15, 30)));
+        assert_eq!(DirectionalFolder::parse("BRIR_E0_A-180.WAV"), Some(Direction::new(0, -180)));
+        for bad in ["BRIR_E91_A0.wav", "BRIR_E0_A361.wav", "BRIR_E0_A9223372036854775807.wav", "BRIR_E0.wav", "é.wav"] {
+            assert_eq!(DirectionalFolder::parse(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn an_unreadable_folder_says_so() {
+        let e = DirectionalFolder::open(Path::new("/nonexistent/folder")).err().unwrap();
+        assert!(e.starts_with("Can't read"), "{e}");
+    }
+
+    #[test]
+    fn resampling_keeps_shared_responses_shared() {
+        let channels = vec![vec![0.5; 100], vec![0.25; 100]];
+        let set = BrirSet::from_channels(channels, 48_000.0, ChannelOrder::InputMajor, SpeakerOrder::Standard);
+        let set = set.unwrap().resampled(44_100.0);
+        let (l, r) = (&set.speakers[0], &set.speakers[1]);
+        assert!(Arc::ptr_eq(&l.left, &r.right) && Arc::ptr_eq(&l.right, &r.left) && !Arc::ptr_eq(&l.left, &l.right));
+        assert_eq!((set.len(), set.sample_rate), (92, 44_100.0));
     }
 }

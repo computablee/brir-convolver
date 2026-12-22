@@ -246,10 +246,11 @@ impl Scene {
             }
             Tab::Spectrogram => {
                 (0..4).for_each(|i| card(self.cell(i)));
-                footnote(
-                    "Time–frequency energy of each path (1024-sample Hann window, 1.3 ms hop). Brightness is relative to \
-                     the loudest point across all four paths.",
-                );
+                footnote(&format!(
+                    "Time–frequency energy of each path (1024-sample Hann window, {:.1} ms hop). Brightness is relative \
+                     to the loudest point across all four paths.",
+                    a.spec_hop as f64 / a.sample_rate * 1000.0
+                ));
                 self.draw_spectrograms(&a)
             }
             Tab::Impulse => {

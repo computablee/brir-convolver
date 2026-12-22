@@ -107,6 +107,7 @@ pub struct DirectionIndex {
 }
 
 impl DirectionIndex {
+    /// `directions` can't be empty; `DirectionalFolder::open` sees to that.
     pub fn new(directions: impl IntoIterator<Item = Direction>) -> Self {
         // Same tie-break as DirectionalFolder::nearest: lowest (elevation, azimuth) wins.
         let mut dirs: Vec<_> =
@@ -126,11 +127,16 @@ impl DirectionIndex {
         best
     }
 
+    /// Nothing is nearest to an angle that isn't a number. Staying put beats closing the app.
+    fn stay(&self, current: Option<Direction>) -> Direction {
+        current.unwrap_or(self.dirs[0].0)
+    }
+
     /// The exported direction nearest to (elevation, azimuth). Keeps `current` unless the nearest one is closer by
     /// more than `hysteresis` degrees, so a head held near a boundary doesn't flip between two files.
     pub fn nearest(&self, e: f64, a: f64, current: Option<Direction>, hysteresis: f64) -> Direction {
         let v = unit(e, a);
-        let (b, best_dot) = self.best(v, |_| true).expect("a directional folder has at least one direction");
+        let Some((b, best_dot)) = self.best(v, |_| true) else { return self.stay(current) };
         match current {
             Some(cur) if cur != b && hysteresis > 0.0 => {
                 let angle = degrees(dot(unit(cur.elevation as f64, cur.azimuth as f64), v));
@@ -154,6 +160,9 @@ impl DirectionIndex {
         current: Option<Direction>,
         hysteresis: f64,
     ) -> Direction {
+        if !e.is_finite() || !a.is_finite() {
+            return self.stay(current);
+        }
         if mode == DirectionRounding::Nearest {
             return self.nearest(e, a, current, hysteresis);
         }
@@ -184,5 +193,20 @@ impl DirectionIndex {
             ok(de, e, false) && ok(da, a, (da.abs() - 180.0).abs() < eps)
         })
         .map_or_else(|| self.nearest(e, a, None, 0.0), |b| b.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn angles_that_are_not_numbers_change_nothing() {
+        let (front, side) = (Direction::new(0, 0), Direction::new(0, 90));
+        let index = DirectionIndex::new([front, side]);
+        for mode in DirectionRounding::ALL {
+            assert_eq!(index.choose(f64::NAN, f64::NAN, mode, Some(side), 2.0), side);
+            index.choose(0.0, f64::NAN, mode, None, 2.0); // any answer will do
+        }
     }
 }

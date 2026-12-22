@@ -1,4 +1,5 @@
 mod analysis;
+mod bench;
 mod brir;
 mod ca;
 mod camera;
@@ -24,6 +25,9 @@ fn main() {
     if let Some(i) = args.iter().position(|a| a == "--selftest") {
         let ok = selftest::run(args.get(i + 1).map_or("", |s| s));
         std::process::exit(!ok as i32);
+    }
+    if let Some(i) = args.iter().position(|a| a == "--bench") {
+        std::process::exit(!bench::run(args.get(i + 1).map_or("", |s| s), args.get(i + 2).map_or("", |s| s)) as i32);
     }
     if args.iter().any(|a| a == "--diagnose") {
         std::process::exit(!diagnose::run(&args) as i32);

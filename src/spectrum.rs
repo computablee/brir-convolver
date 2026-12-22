@@ -4,7 +4,8 @@
 use crate::vdsp::RealFft;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 
-const RING: usize = 1 << 14;
+/// Twice the longest window, so that the audio thread doesn't write where a window is being read.
+const RING: usize = 1 << 15;
 /// The lowest level shown.
 pub const FLOOR_DB: f64 = -90.0;
 /// Bands per octave: each is a twelfth of an octave wide.
@@ -78,10 +79,10 @@ pub struct Analyzer {
 
 /// About 85 ms of audio, whatever the rate: long enough to tell bass notes apart, short enough to look immediate.
 fn length_for(sample_rate: f64) -> usize {
-    if sample_rate > 70_000.0 {
-        8192
-    } else {
-        4096
+    match sample_rate {
+        r if r > 140_000.0 => 16_384,
+        r if r > 70_000.0 => 8192,
+        _ => 4096,
     }
 }
 
@@ -147,5 +148,19 @@ impl Analyzer {
             if power > 0.0 { (10.0 * power.log10()).max(FLOOR_DB) } else { FLOOR_DB }
         }));
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_last_about_as_long_at_every_rate() {
+        for rate in [44_100.0, 48_000.0, 88_200.0, 96_000.0, 176_400.0, 192_000.0] {
+            let n = length_for(rate);
+            assert!((0.08..0.1).contains(&(n as f64 / rate)), "{rate}");
+            assert!(2 * n <= RING);
+        }
     }
 }

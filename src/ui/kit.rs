@@ -119,8 +119,9 @@ impl Ink {
 }
 
 /// What a control does. The functions run on the main thread and may change the state.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub enum Action {
+    #[default]
     None,
     Click(fn()),
     Flag(fn(bool)),
@@ -236,11 +237,6 @@ impl Elem {
 pub struct TargetIvars {
     action: Cell<Action>,
     values: RefCell<Vec<String>>,
-}
-impl Default for Action {
-    fn default() -> Self {
-        Action::None
-    }
 }
 
 define_class!(
@@ -790,10 +786,7 @@ pub struct Widget {
     measured: Cell<Option<(f64, NSSize)>>,
 }
 
-fn upcast<T: ClassType + Message>(v: Retained<T>) -> Retained<NSView>
-where
-    T: AsRef<NSView>,
-{
+fn upcast<T: ClassType + Message + AsRef<NSView>>(v: Retained<T>) -> Retained<NSView> {
     let v: &NSView = (*v).as_ref();
     v.retain()
 }

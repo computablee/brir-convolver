@@ -20,6 +20,11 @@
 //! **Spectrum layout.** Spectra are stored by groups of four bins, with a group's partitions next to each
 //! other: multiplying the delay line with the filters then reads memory in order, keeps its running sums in
 //! registers, and does both ears in one pass.
+//!
+//! **Silent sources.** A source whose input has been digital silence for as long as its filter is adds exactly
+//! nothing, so it is left out: no transform, no multiplication. That is the everyday case for a surround device playing
+//! stereo, where nine of eleven speakers have nothing to do. It lowers the average load, not the worst case, which is
+//! still every speaker playing at once.
 
 use crate::brir::{Feed, Routing, Speaker};
 use crate::vdsp::RealFft;
@@ -98,6 +103,7 @@ type EarBins = [[f64; LANES]; 4];
 struct Render {
     fdl: Vec<Vec<Bins>>,     // per source: [H/4][P] frequency-domain delay line
     src_in: Vec<Vec<f64>>,   // per source: 2B sliding input window
+    quiet: Vec<usize>,       // per source: latest blocks in a row whose spectrum is zero (P = the whole delay line)
     dry: [Vec<f64>; 2],      // 2B: dry delay line (read at pos, written at B + pos)
     out: [Vec<f64>; 2],      // B wet output of the previous block (pre-gain)
     chan: Vec<Vec<f64>>,     // per input channel: B samples of the current run
@@ -208,6 +214,7 @@ impl Convolver {
             render: UnsafeCell::new(Render {
                 fdl: vec![vec![[[0.0; LANES]; 2]; h / LANES * p]; s],
                 src_in: vec![zeros(n); s],
+                quiet: vec![p; s],
                 dry: pair(n),
                 out: pair(b),
                 chan: vec![zeros(b); channels],
@@ -267,8 +274,11 @@ impl Convolver {
         true
     }
     pub fn stop_test(&self) {
-        if matches!(self.test_state.load(Relaxed), TEST_START | TEST_PLAYING) {
-            self.test_state.store(TEST_STOP, Release);
+        // Only a test that is still going can be stopped: one that finishes meanwhile must stay finished.
+        for going in [TEST_START, TEST_PLAYING] {
+            if self.test_state.compare_exchange(going, TEST_STOP, AcqRel, Relaxed).is_ok() {
+                return;
+            }
         }
     }
     pub fn test_active(&self) -> bool {
@@ -332,6 +342,7 @@ impl Convolver {
     fn convolve(
         &self,
         fdl: &[Vec<Bins>],
+        quiet: &[usize],
         fdl_pos: usize,
         list: &[usize],
         other_slot: bool,
@@ -340,12 +351,18 @@ impl Convolver {
         dst: &mut [Vec<f64>; 2],
     ) {
         let p = self.partitions;
+        // A source with nothing but zeros in its delay line adds nothing.
+        let sounding = |s: &&usize| quiet[**s] < p;
+        if !list.iter().any(|s| sounding(&s)) {
+            dst.iter_mut().for_each(|d| d.fill(0.0));
+            return;
+        }
         for x in acc.iter_mut().flatten() {
             x.fill(0.0);
         }
         // Packed bin 0 holds DC (real) and Nyquist (imaginary) — both purely real products.
         let mut edge = [[0.0f64; 2]; 2];
-        for &s in list {
+        for &s in list.iter().filter(sounding) {
             let slot = self.active_slot[s].load(Relaxed) ^ other_slot as usize;
             // SAFETY: the audio thread owns the active slot, and the other one while this source is fading.
             let filter: &[EarBins] = unsafe { &*self.filters[s][slot].get() };
@@ -380,7 +397,18 @@ impl Convolver {
 
     fn process_block(&self, r: &mut Render) {
         let (b, p) = (self.block_size, self.partitions);
-        for (x, fdl) in r.src_in.iter_mut().zip(&mut r.fdl) {
+        for ((x, fdl), quiet) in r.src_in.iter_mut().zip(&mut r.fdl).zip(&mut r.quiet) {
+            // Usually the first sample decides, so this costs nothing while there is sound.
+            if x.iter().all(|v| *v == 0.0) {
+                // The spectrum of silence is zero. Once the whole delay line is, there's nothing left to overwrite.
+                // (The input window needn't be moved along: it's all zeros.)
+                if *quiet < p {
+                    fdl.chunks_exact_mut(p).for_each(|group| group[r.fdl_pos] = [[0.0; LANES]; 2]);
+                    *quiet += 1;
+                }
+                continue;
+            }
+            *quiet = 0;
             let [re, im] = &mut r.spec;
             self.fft.forward(x, re, im);
             for (group, (re, im)) in fdl.chunks_exact_mut(p).zip(re.chunks_exact(LANES).zip(im.chunks_exact(LANES))) {
@@ -399,11 +427,11 @@ impl Convolver {
             }
             r.fade_step = 0;
         }
-        self.convolve(&r.fdl, r.fdl_pos, &r.all_sources, false, &mut r.acc, &mut r.time, &mut r.out);
+        self.convolve(&r.fdl, &r.quiet, r.fdl_pos, &r.all_sources, false, &mut r.acc, &mut r.time, &mut r.out);
         if !r.fade_list.is_empty() {
             // out = all sources (old filters) + w · (fading sources' new − old), w rising linearly to 1.
-            self.convolve(&r.fdl, r.fdl_pos, &r.fade_list, false, &mut r.acc, &mut r.time, &mut r.fade_old);
-            self.convolve(&r.fdl, r.fdl_pos, &r.fade_list, true, &mut r.acc, &mut r.time, &mut r.fade_new);
+            self.convolve(&r.fdl, &r.quiet, r.fdl_pos, &r.fade_list, false, &mut r.acc, &mut r.time, &mut r.fade_old);
+            self.convolve(&r.fdl, &r.quiet, r.fdl_pos, &r.fade_list, true, &mut r.acc, &mut r.time, &mut r.fade_new);
             let (total, base) = ((self.fade_blocks * b) as f64, (r.fade_step * b) as f64);
             for ear in 0..2 {
                 let news_olds = r.fade_new[ear].iter().zip(&r.fade_old[ear]);
@@ -434,7 +462,10 @@ impl Convolver {
             TEST_STOP => return self.test_state.store(TEST_FINISHED, Release),
             TEST_START => {
                 r.test_play_pos = 0;
-                self.test_state.store(TEST_PLAYING, Relaxed);
+                // Not a plain store: the UI may have asked to stop since the load above, and that must win.
+                if self.test_state.compare_exchange(TEST_START, TEST_PLAYING, AcqRel, Acquire).is_err() {
+                    return self.test_state.store(TEST_FINISHED, Release);
+                }
             }
             TEST_PLAYING => {}
             _ => return,
@@ -783,5 +814,82 @@ fn multiply_accumulate(x: &[Bins], h: &[EarBins], pos: usize) -> EarBins {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::brir::InputRole;
+    use crate::selftest::synthetic_set;
+
+    const B: usize = 64;
+
+    fn convolver(speakers: &[Speaker], frames: usize) -> Convolver {
+        let set = synthetic_set(speakers, frames);
+        let roles: Vec<_> = speakers.iter().map(|s| InputRole::Speaker(*s)).collect();
+        Convolver::new(&Routing::make(&set, &roles, 1.0), 48_000.0, B, 0.0, false, f64::INFINITY)
+    }
+
+    fn play(c: &Convolver, x: &[Vec<f32>]) -> [Vec<f32>; 2] {
+        let mut out = [(); 2].map(|_| vec![0.0; x[0].len()]);
+        let [l, r] = &mut out;
+        c.process_planar(&x.iter().map(|c| &c[..]).collect::<Vec<_>>(), l, r);
+        out
+    }
+
+    /// Two speakers that fall silent and start again at different times, compared with convolving directly. The gaps
+    /// are shorter than, as long as, and longer than the filter (5 blocks), and the bursts don't start on a block.
+    #[test]
+    fn silence_is_skipped_exactly() {
+        let speakers = [Speaker::FL, Speaker::FR];
+        let set = synthetic_set(&speakers, 300);
+        let c = convolver(&speakers, 300);
+        let n = 60 * B;
+        let burst = |i: usize, spans: &[(usize, usize)]| {
+            let on = spans.iter().any(|(from, to)| (*from..*to).contains(&i));
+            if on { ((i * 7919) % 1000) as f32 / 1000.0 - 0.5 } else { 0.0 }
+        };
+        let x = [
+            (0..n).map(|i| burst(i, &[(10, 500), (700, 900), (1_300, 1_301), (2_500, 2_600)])).collect::<Vec<f32>>(),
+            (0..n).map(|i| burst(i, &[(1_000, 1_100), (3_000, 3_003)])).collect(),
+        ];
+        let y = play(&c, &x);
+        for ear in 0..2 {
+            for i in 0..n - B {
+                let direct: f64 = (0..2)
+                    .map(|s| {
+                        let ir = if ear == 0 { &set.speakers[s].left } else { &set.speakers[s].right };
+                        (0..ir.len().min(i + 1)).map(|k| ir[k] * x[s][i - k] as f64).sum::<f64>()
+                    })
+                    .sum();
+                assert!((y[ear][i + B] as f64 - direct).abs() < 1e-6, "ear {ear}, sample {i}");
+            }
+        }
+        // SAFETY: nothing is playing.
+        assert_eq!(unsafe { &*c.render.get() }.quiet, [c.partitions; 2]);
+        assert!(y.iter().all(|y| y[n - B..].iter().all(|v| *v == 0.0)));
+    }
+
+    /// A BRIR swapped while its speaker is silent is the one heard when it starts to play.
+    #[test]
+    fn swapping_a_silent_speaker() {
+        let c = convolver(&[Speaker::FL], 200);
+        assert!(c.swap_ir(0, &[0.25], &[0.5]));
+        play(&c, &[vec![0.0; B * (c.fade_blocks + 2)]]);
+        assert!(!c.swaps_pending());
+        let y = play(&c, &[vec![1.0; 4 * B]]);
+        assert!((y[0][3 * B] - 0.25).abs() < 1e-6 && (y[1][3 * B] - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_test_stopped_before_it_starts_does_not_play() {
+        let c = convolver(&[Speaker::FL], 200);
+        assert!(c.start_test(vec![0.5; 1000], vec![0.5; 1000]));
+        c.stop_test();
+        let y = play(&c, &[vec![0.0; 10 * B]]);
+        assert!(c.test_finished() && y[0].iter().all(|v| *v == 0.0));
+        c.stop_test();
+        assert!(c.test_finished(), "stopping a finished test leaves it finished");
     }
 }

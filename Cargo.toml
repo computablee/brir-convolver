@@ -33,6 +33,12 @@ objc2-image-io = "0.3"
 objc2-service-management = "0.3"
 objc2-uniform-type-identifiers = "0.3"
 
+[lints.clippy]
+# Signal processing here runs one index over several arrays at once, often with an offset; iterators would hide that.
+needless_range_loop = "allow"
+# Speakers go by their usual names: FL, LFE, TBR.
+upper_case_acronyms = "allow"
+
 [profile.release]
 opt-level = 3
 lto = "fat"
