@@ -298,13 +298,11 @@ device (median of three runs):
 
 | | Swift | Rust, before optimizing | Rust, now |
 |---|---|---|---|
-| No resampling, windows closed | 41% | 6.4% | 6.3% |
-| No resampling, analysis in view | 41% | 14% | 14% |
-| Resampled BRIR, windows closed | 41% | 6.0% | 6.4% |
-| Resampled BRIR, analysis in view | 41% | 14% | 15% |
+| Convolving, windows closed | 41% | 6.4% | 6.3% |
+| Convolving, analysis in view | 41% | 14% | 14% |
 | Convolution off, analysis in view | 0.1% | 0.0% | 0.0% |
 
-Resampling happens once, when the BRIR is loaded, so it makes no real difference here but does to how long loading takes:
+Resampling happens once, when the BRIR is loaded, so it costs nothing while playing, only time while loading:
 
 | Loading | Swift | Rust, before optimizing | Rust, now |
 |---|---|---|---|
