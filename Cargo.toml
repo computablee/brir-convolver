@@ -3,7 +3,6 @@ members = [".", "Driver"]
 
 [package]
 name = "brirconvolver"
-version = "1.0.0"
 edition = "2021"
 description = "Applies a BRIR to all system audio on macOS"
 publish = false

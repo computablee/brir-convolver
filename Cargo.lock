@@ -19,7 +19,7 @@ dependencies = [
 
 [[package]]
 name = "brirconvolver"
-version = "1.0.0"
+version = "0.0.0"
 dependencies = [
  "block2",
  "dispatch2",
@@ -44,7 +44,7 @@ dependencies = [
 
 [[package]]
 name = "brirconvolver-device"
-version = "1.0.0"
+version = "0.0.0"
 
 [[package]]
 name = "dispatch2"

@@ -7,6 +7,15 @@ export PATH="$PATH:$HOME/.cargo/bin:/opt/homebrew/bin"
 command -v cargo >/dev/null || { echo "Rust isn't installed; get it from https://rustup.rs" >&2; exit 1; }
 export MACOSX_DEPLOYMENT_TARGET=14.4
 TARGET=aarch64-apple-darwin
+# The only place the version is written. The Cargo.toml files leave it out: cargo can't read it from a file.
+VERSION="$(cat VERSION)"
+[[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "VERSION should be like 1.2.3, not \"$VERSION\"" >&2; exit 1; }
+# Copies an Info.plist, with the version added.
+info_plist() {
+    cp "$1" "$2"
+    plutil -replace CFBundleShortVersionString -string "$VERSION" "$2"
+    plutil -replace CFBundleVersion -string "$VERSION" "$2"
+}
 OUT="${CARGO_TARGET_DIR:-target}/$TARGET/release"
 
 echo "Compiling…"
@@ -18,7 +27,7 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$OUT/BRIRConvolver" "$APP/Contents/MacOS/BRIRConvolver"
 
-cp Info.plist "$APP/Contents/Info.plist"
+info_plist Info.plist "$APP/Contents/Info.plist"
 
 # Virtual surround audio device (AudioServerPlugIn), shipped inside the app and installed from it.
 echo "Linking surround device driver…"
@@ -28,7 +37,7 @@ xcrun clang -bundle -target arm64-apple-macos14.4 \
     -Wl,-exported_symbol,_BRIRConvolverDevice_Create -Wl,-dead_strip -Wl,-x \
     "$OUT/libbrirconvolver_device.a" -framework CoreFoundation \
     -o "$DRV/Contents/MacOS/BRIRConvolverSurround"
-cp Driver/Info.plist "$DRV/Contents/Info.plist"
+info_plist Driver/Info.plist "$DRV/Contents/Info.plist"
 codesign --force --sign - --timestamp=none "$DRV" >/dev/null
 
 # App icon: any square-ish Icon.png / Icon.jpg next to this script becomes the .icns
@@ -47,7 +56,7 @@ if [[ -n "$ICON_SRC" ]]; then
     echo "Icon: $ICON_SRC"
 fi
 codesign --force --sign - --timestamp=none "$APP" >/dev/null
-echo "Built: $(pwd)/$APP"
+echo "Built: $(pwd)/$APP ($VERSION)"
 
 if [[ "${1:-}" == "--test" ]]; then
     echo "Unit tests…"
