@@ -283,19 +283,56 @@ level difference, and the first reflections.
 The app and the driver are written in Rust (`src/` and `Driver/src/`), with AppKit for the interface.
 `Driver/DriverTest.c` stays in C on purpose: it loads the built driver the way Core Audio does.
 
-### Compared with the Swift version
+### Compared with earlier versions
 
-The app was originally written in Swift and SwiftUI. `bench/compare.sh path/to/brir.wav` builds that version from git
-history and compares the two. Measured on an M4 Max with a true-stereo BRIR, partition 512, 48 kHz and a
-12-channel input (CPU is % of one core; memory is the footprint Activity Monitor shows):
+The app was originally written in Swift and SwiftUI. `bench/compare.sh path/to/brir.wav` builds that version (`8103a4f`)
+and the last Rust version before the optimizations (`d7c8eed`) from git history, and compares them with the current one.
 
-| | Swift CPU | Rust CPU | Swift memory | Rust memory |
-|---|---|---|---|---|
-| Convolving, window closed | 35% | 2.2% | 46 MB | 24 MB |
-| Convolving, window open | 35% | 10% | 45 MB | 26 MB |
-| Convolving, live meters in view | 35% | 14% | 45 MB | 27 MB |
-| Convolving, analysis window open too | 42% | 11% | 284 MB | 40 MB |
-| Convolution off, window open | 0.3% | 0.0% | 40 MB | 24 MB |
+Measured on an Apple M6 on mains power, at `57d277d`, with a demanding true-stereo BRIR of 1.46 s. It is used at 48 kHz,
+the output's rate, so that nothing needs resampling, and converted to 196 kHz, so that the app has to resample it to
+48 kHz. The app only ever resamples the BRIR: when a track has another rate than the output, macOS converts it, the same
+way for every version.
 
-These figures were measured when the analysis was a separate window; it is now part of the main window, so the
-"window open" rows no longer correspond exactly to the current app.
+**CPU of the running app**, % of one core, with partition 512 and stereo noise playing into the 12-channel surround
+device (median of three runs):
+
+| | Swift | Rust, before optimizing | Rust, now |
+|---|---|---|---|
+| No resampling, windows closed | 41% | 6.4% | 6.3% |
+| No resampling, analysis in view | 41% | 14% | 14% |
+| Resampled BRIR, windows closed | 41% | 6.0% | 6.4% |
+| Resampled BRIR, analysis in view | 41% | 14% | 15% |
+| Convolution off, analysis in view | 0.1% | 0.0% | 0.0% |
+
+Resampling happens once, when the BRIR is loaded, so it makes no real difference here but does to how long loading takes:
+
+| Loading | Swift | Rust, before optimizing | Rust, now |
+|---|---|---|---|
+| Resampling the BRIR from 196 to 48 kHz | 651 ms | 664 ms | 5.0 ms |
+| Analysing the BRIR (at 48 kHz) | 141 ms | 70 ms | 25 ms |
+
+**Memory**, as Activity Monitor shows it, while convolving with the analysis in view (one run):
+
+| | Swift | Rust, before optimizing | Rust, now |
+|---|---|---|---|
+| No resampling, just after launch | 199 MB | 152 MB | 177 MB |
+| No resampling, after 20 minutes | 355 MB and growing | 108 MB | 109 MB |
+| Resampled BRIR, just after launch | 354 MB | 319 MB | 424 MB |
+| Resampled BRIR, after 20 minutes | 455 MB and growing | 170 MB | 162 MB |
+
+The Swift version leaks 8 to 10 MB a minute, with its windows closed too: SwiftUI's records of what to update pile up
+each time the meters move. At that rate it reaches 3.5 GB in about 6 hours. The Rust versions shrink instead, as macOS
+takes back the memory that loading a BRIR needed.
+
+**The convolver on its own**, % of one core, from the self-test:
+
+| | Swift | Rust, before optimizing | Rust, now |
+|---|---|---|---|
+| Stereo, partition 128 | 6.5% | 2.1% | 2.2% |
+| Stereo, partition 512 | 1.9% | 0.56% | 0.58% |
+| 7.1 (every speaker playing), partition 128 | 27% | 7.7% | 7.7% |
+| 7.1 (every speaker playing), partition 512 | 6.4% | 2.1% | 2.0% |
+
+The optimizations made loading faster, and surround BRIRs cheaper while some of their speakers are silent, which none of
+these cases has. In the Swift version the analysis is a window of its own, open here next to the main one; in the Rust
+versions it is part of the main window.
